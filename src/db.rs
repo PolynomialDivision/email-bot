@@ -27,6 +27,10 @@ pub struct DeliveryNotice {
     pub room_id: String,
 }
 
+/// How long a reply being sent inline is left to that send before the retry worker may take
+/// it: well above one SMTP exchange (lettre gives each command a minute).
+pub const INLINE_SEND_GRACE_SECS: i64 = 600;
+
 #[derive(Clone)]
 pub struct Db {
     conn: Arc<Mutex<Connection>>,
@@ -414,6 +418,10 @@ impl Db {
 
     /// Insert a pending Matrix→Email route before attempting SMTP.
     /// Uses INSERT OR IGNORE so duplicate events from Matrix sync are harmless.
+    ///
+    /// The row is due for the retry worker only after [`INLINE_SEND_GRACE_SECS`]: until then
+    /// the inline send owns it (the worker would send the same mail a second time). Should the
+    /// bot stop before the outcome is recorded, the worker sends it once that time is over.
     pub async fn store_matrix_reply_pending(
         &self,
         matrix_event_id: &str,
@@ -436,8 +444,9 @@ impl Db {
             conn.execute(
                 "INSERT OR IGNORE INTO message_routes \
                  (matrix_event_id, email_message_id, thread_root_email_message_id, \
-                  subject, origin, smtp_status, smtp_attempts, smtp_payload, room_id, created_at) \
-                 VALUES (?1, ?2, ?3, ?4, 'matrix', 'pending', 0, ?5, ?6, ?7)",
+                  subject, origin, smtp_status, smtp_attempts, smtp_payload, room_id, created_at, \
+                  smtp_next_retry_at) \
+                 VALUES (?1, ?2, ?3, ?4, 'matrix', 'pending', 0, ?5, ?6, ?7, ?8)",
                 params![
                     matrix_event_id,
                     our_message_id,
@@ -445,7 +454,8 @@ impl Db {
                     subject,
                     smtp_payload,
                     room_id,
-                    now
+                    now,
+                    now + INLINE_SEND_GRACE_SECS
                 ],
             )?;
             Ok::<(), anyhow::Error>(())
@@ -647,8 +657,8 @@ impl Db {
     }
 
     /// Fetch SMTP routes eligible for (re)delivery: status is 'pending' or 'failed',
-    /// attempts < 10, and next_retry_at is either NULL (pending, never attempted)
-    /// or already past due. Covers crash-recovery of PENDING records.
+    /// attempts < 10, and next_retry_at is either NULL (a pending row written before it got
+    /// one) or already past due. Covers crash-recovery of PENDING records.
     pub async fn get_failed_smtp_routes(&self, limit: usize) -> Result<Vec<SmtpRetryItem>> {
         let conn = Arc::clone(&self.conn);
         let now = chrono::Utc::now().timestamp();
@@ -783,6 +793,28 @@ mod tests {
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_reply_being_sent_is_not_picked_up_by_the_retry_worker() {
+        let (_dir, db) = test_db();
+        db.store_matrix_reply_pending("$a", "!room:example.org", "<a@x>", None, None, "{}")
+            .await
+            .unwrap();
+        // the inline send is still running: the retry worker must not send it a second time
+        assert!(db.get_failed_smtp_routes(10).await.unwrap().is_empty());
+        // a crash before the outcome was recorded: due once its grace time is over
+        {
+            let conn = db.conn.lock().unwrap_or_else(|e| e.into_inner());
+            conn.execute(
+                "UPDATE message_routes SET smtp_next_retry_at = ?1 WHERE matrix_event_id = '$a'",
+                rusqlite::params![chrono::Utc::now().timestamp() - 1],
+            )
+            .unwrap();
+        }
+        let due = db.get_failed_smtp_routes(10).await.unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].matrix_event_id, "$a");
     }
 
     #[tokio::test]
