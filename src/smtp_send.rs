@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use crate::config::SmtpConfig;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct SmtpReply {
     /// Matrix sender's display name, used in the From header.
     pub display_name: String,

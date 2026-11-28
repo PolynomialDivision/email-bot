@@ -384,7 +384,20 @@ async fn send_matrix_email(
         action
     );
 
-    // Step 2: attempt SMTP delivery.
+    // Step 2: attempt SMTP delivery, in a task of its own: the sync loop that called this
+    // handler goes on meanwhile (an SMTP server may take minutes to answer). The route is
+    // stored, so a send cut off by a stop is taken up by the retry worker.
+    tokio::spawn(deliver(
+        state.clone(),
+        event_id.to_owned(),
+        smtp_reply.clone(),
+    ));
+}
+
+/// Send `smtp_reply` and record the outcome on its route.
+async fn deliver(state: ReplyState, event_id: String, smtp_reply: SmtpReply) {
+    let event_id = event_id.as_str();
+    let smtp_reply = &smtp_reply;
     let t = std::time::Instant::now();
     match send_reply(&state.smtp_config, &state.smtp_password, smtp_reply).await {
         Ok(()) => {
@@ -535,6 +548,66 @@ fn sanitize_reply_body(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::sanitize_reply_body;
+
+    #[tokio::test]
+    async fn a_reply_does_not_wait_for_the_mail_server() {
+        use super::{send_matrix_email, ReplyState};
+        use crate::{config::SmtpConfig, db::Db, smtp_send::SmtpReply};
+
+        // a mail server that takes the connection and never answers
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let state = ReplyState {
+            bot_user_id: "@bot:example.org".try_into().unwrap(),
+            allowed_repliers: Default::default(),
+            smtp_config: SmtpConfig {
+                host: "127.0.0.1".to_owned(),
+                port,
+                username: "bridge@example.org".to_owned(),
+                from_address: "bridge@example.org".to_owned(),
+                list_address: "list@example.org".to_owned(),
+                require_smtps: false,
+                allow_new_threads_from_matrix: true,
+                list_confirmation_timeout_secs: None,
+            },
+            smtp_password: "unused".to_owned(),
+            db: Db::open(dir.path().join("email-bot.sqlite3")).unwrap(),
+            allowed_rooms: Default::default(),
+        };
+        let reply = SmtpReply::new_thread(
+            "Someone".to_owned(),
+            "@someone:example.org".to_owned(),
+            "$event:example.org".to_owned(),
+            "Someone via Matrix: hello".to_owned(),
+            "hello".to_owned(),
+        );
+        // the sync handler's part: the route is stored, then the handler is done
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            send_matrix_email(
+                &state,
+                "$event:example.org",
+                "!room:example.org",
+                "@someone:example.org",
+                "Someone",
+                &reply,
+                None,
+                Some("Someone via Matrix: hello"),
+                5,
+                "test",
+            ),
+        )
+        .await
+        .expect("the handler waits for nobody");
+        assert_eq!(state.db.smtp_queue_stats().await.unwrap().0, 1, "stored");
+    }
 
     #[test]
     fn strips_quoted_lines() {
