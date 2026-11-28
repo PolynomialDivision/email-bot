@@ -1,21 +1,16 @@
+use std::sync::Arc;
+
 use anyhow::{Context, Result};
 use mxbot_common::matrix_sdk::{
-    ruma::{
-        events::{
-            relation::Thread,
-            room::{
-                message::{
-                    FileMessageEventContent, ImageMessageEventContent, MessageType, Relation,
-                    RoomMessageEventContent,
-                },
-                ImageInfo, MediaSource,
-            },
-        },
-        OwnedEventId, OwnedTransactionId, UInt,
-    },
+    ruma::{events::room::MediaSource, OwnedEventId, OwnedTransactionId},
     RoomState,
 };
-use mxbot_common::{media, send::send_with_retry_txn, Bot};
+use mxbot_common::{
+    format::Message,
+    media,
+    send::{self, SendKey},
+    Bot,
+};
 use sha2::{Digest, Sha256};
 use tracing::{debug, info, warn};
 
@@ -82,8 +77,7 @@ pub async fn post_email(
     };
 
     let txn_base = post_transaction_base(&email.message_id, &plain);
-    let mut content = RoomMessageEventContent::text_html(plain, html);
-
+    let mut root = None;
     if let Some((ref root_event_id_str, _)) = thread_info {
         match root_event_id_str.parse::<OwnedEventId>() {
             Ok(root_event_id) => {
@@ -92,8 +86,7 @@ pub async fn post_email(
                     root_event_id = %root_event_id,
                     "matrix_post: attaching m.thread relation"
                 );
-                let thread = Thread::reply(root_event_id.clone(), root_event_id);
-                content.relates_to = Some(Relation::Thread(thread));
+                root = Some(root_event_id);
             }
             Err(e) => {
                 warn!(
@@ -105,6 +98,7 @@ pub async fn post_email(
             }
         }
     }
+    let message = post_message(plain, html, root);
 
     let rooms: Vec<_> = bot
         .broadcast_rooms()
@@ -127,8 +121,8 @@ pub async fn post_email(
 
     for room in &rooms {
         let t_send = std::time::Instant::now();
-        let txn_id = transaction_id(&txn_base, room.room_id().as_str(), "post");
-        match send_with_retry_txn(room, content.clone(), &txn_id).await {
+        let key = SendKey::stored(transaction_id(&txn_base, room.room_id().as_str(), "post"));
+        match send::post(room, &message, &key).await {
             Ok(event_id) => {
                 let event_id = event_id.to_string();
                 info!(
@@ -205,6 +199,17 @@ pub async fn post_email(
     Ok(())
 }
 
+/// The message of one email (`plain` and `html` from [`format_email`], which escapes what
+/// the email says), in the thread of `root` (the thread's first email) when it answers one.
+/// It notifies nobody.
+fn post_message(plain: String, html: String, root: Option<OwnedEventId>) -> Message {
+    let message = Message::html(plain, html);
+    match root {
+        Some(root) => message.thread_reply(&root, &root),
+        None => message,
+    }
+}
+
 /// The base of this email's transaction IDs: the same email (Message-ID and text) gets the
 /// same IDs, so a post retried from the queue after a partial failure (one room done, the
 /// next failed) returns the events already posted instead of posting them twice. The text is
@@ -261,11 +266,8 @@ async fn post_attachments(bot: &Bot, email: &ParsedEmail, limits: &LimitsConfig,
             .unwrap_or(mime::APPLICATION_OCTET_STREAM);
 
         // Uploaded encrypted for an encrypted room, plain for the others; once per kind.
-        let file = media::Attachment::new(
-            attachment.filename.clone(),
-            mime.clone(),
-            attachment.data.clone(),
-        );
+        let file = Arc::new(file_of(attachment, mime.clone()));
+        let message = Message::file(Arc::clone(&file));
         for room in &rooms {
             debug!(
                 message_id = %email.message_id,
@@ -299,15 +301,14 @@ async fn post_attachments(bot: &Bot, email: &ParsedEmail, limits: &LimitsConfig,
                 elapsed_ms = t_upload.elapsed().as_millis(),
                 "matrix_post: attachment uploaded"
             );
-            let txn_id = transaction_id(
+            let key = SendKey::stored(transaction_id(
                 txn_base,
                 room.room_id().as_str(),
                 &format!("attachment-{idx}"),
-            );
-            // The source again right before every attempt: should encryption have been
+            ));
+            // The source asked again right before the send: should encryption have been
             // switched on since the upload, the file goes up again encrypted.
-            let content = |source| attachment_content(attachment, &mime, source);
-            if let Err(e) = media::send_content_txn(room, &file, content, &txn_id).await {
+            if let Err(e) = send::post(room, &message, &key).await {
                 warn!(
                     message_id = %email.message_id,
                     filename = %attachment.filename,
@@ -327,26 +328,10 @@ async fn post_attachments(bot: &Bot, email: &ParsedEmail, limits: &LimitsConfig,
     }
 }
 
-/// The event for an uploaded attachment: an image as `m.image` with its MIME type and size,
-/// anything else as a bare `m.file`; the file name as body.
-fn attachment_content(
-    attachment: &Attachment,
-    mime: &mime::Mime,
-    source: MediaSource,
-) -> RoomMessageEventContent {
-    if mime.type_() == mime::IMAGE {
-        let mut info = ImageInfo::new();
-        info.mimetype = Some(attachment.content_type.clone());
-        info.size = Some(UInt::new_wrapping(attachment.data.len() as u64));
-        RoomMessageEventContent::new(MessageType::Image(
-            ImageMessageEventContent::new(attachment.filename.clone(), source).info(Box::new(info)),
-        ))
-    } else {
-        RoomMessageEventContent::new(MessageType::File(FileMessageEventContent::new(
-            attachment.filename.clone(),
-            source,
-        )))
-    }
+/// The file of an email's attachment: an image as `m.image`, anything else as `m.file`, with
+/// its MIME type and size; the file name as body.
+fn file_of(attachment: &Attachment, mime: mime::Mime) -> media::Attachment {
+    media::Attachment::new(attachment.filename.clone(), mime, attachment.data.clone())
 }
 
 /// The mxc URI of an upload, plain or encrypted, for the log.
@@ -391,7 +376,7 @@ mod tests {
             .content_type
             .parse()
             .unwrap_or(mime::APPLICATION_OCTET_STREAM);
-        serde_json::to_value(attachment_content(attachment, &mime, source)).unwrap()
+        Message::file(Arc::new(file_of(attachment, mime))).to_json(Some(source))
     }
 
     fn attachment(filename: &str, content_type: &str) -> Attachment {
@@ -414,10 +399,11 @@ mod tests {
                 "msgtype": "m.image",
                 "body": "photo.jpg",
                 "url": "mxc://example.org/abc",
-                "info": { "mimetype": "image/jpeg", "size": 1234 }
+                "info": { "mimetype": "image/jpeg", "size": 1234 },
+                "m.mentions": {}
             })
         );
-        // anything else, audio and video too, a bare m.file
+        // anything else, audio and video too, an m.file (now with its type and size)
         for (name, content_type) in [
             ("minutes.pdf", "application/pdf"),
             ("voice.mp3", "audio/mpeg"),
@@ -429,7 +415,13 @@ mod tests {
                 serde_json::json!({
                     "msgtype": "m.file",
                     "body": name,
-                    "url": "mxc://example.org/abc"
+                    "url": "mxc://example.org/abc",
+                    "info": {
+                        "mimetype": content_type.parse::<mime::Mime>()
+                            .map_or("application/octet-stream".to_owned(), |m| m.to_string()),
+                        "size": 1234
+                    },
+                    "m.mentions": {}
                 })
             );
         }
@@ -455,5 +447,65 @@ mod tests {
         assert_eq!(content["file"]["url"], "mxc://example.org/enc");
         assert_eq!(content["msgtype"], "m.image");
         assert_eq!(content["info"]["mimetype"], "image/png");
+    }
+
+    /// What the post of an email sends: the content as JSON.
+    fn posted(plain: &str, html: &str, root: Option<&str>) -> serde_json::Value {
+        let root = root.map(|r| OwnedEventId::try_from(r).unwrap());
+        post_message(plain.into(), html.into(), root).to_json(None)
+    }
+
+    #[test]
+    fn what_an_email_post_sends() {
+        use serde_json::json;
+        assert_eq!(
+            posted("📧 Hi\n👤 A", "📧 <strong>Hi</strong><br>", None),
+            json!({"msgtype": "m.text", "body": "📧 Hi\n👤 A", "format": "org.matrix.custom.html",
+                   "formatted_body": "📧 <strong>Hi</strong><br>", "m.mentions": {}})
+        );
+        assert_eq!(
+            posted(
+                "↩️ Re: Hi",
+                "↩️ <strong>Re: Hi</strong>",
+                Some("$root:example.org")
+            ),
+            json!({"msgtype": "m.text", "body": "↩️ Re: Hi", "format": "org.matrix.custom.html",
+                   "formatted_body": "↩️ <strong>Re: Hi</strong>",
+                   "m.relates_to": {"rel_type": "m.thread", "event_id": "$root:example.org",
+                                    "m.in_reply_to": {"event_id": "$root:example.org"}},
+                   "m.mentions": {}})
+        );
+    }
+
+    #[test]
+    fn what_an_email_says_is_shown_as_it_is_and_mentions_nobody() {
+        let nasty = "@eve:example.org **now** [click](https://evil.example) <b>x</b>";
+        let email = ParsedEmail {
+            uid: 1,
+            mailbox: "INBOX".to_owned(),
+            message_id: "id".to_owned(),
+            in_reply_to: None,
+            references: vec![],
+            subject: nasty.to_owned(),
+            from_name: Some(nasty.to_owned()),
+            from_email: "eve@example.org".to_owned(),
+            date: None,
+            list_id: None,
+            body_plain: Some(nasty.to_owned()),
+            body_html: None,
+            attachments: vec![],
+            thread_root: None,
+            bridge_origin: None,
+            matrix_event_id: None,
+        };
+        let (plain, html) = format_email(&email, &LimitsConfig::default());
+        let sent = post_message(plain, html, None).to_json(None);
+        let body = sent["body"].as_str().unwrap();
+        assert_eq!(body.matches(nasty).count(), 3, "{body}");
+        let html = sent["formatted_body"].as_str().unwrap();
+        assert!(!html.contains("<a ") && !html.contains("<b>"), "{html}");
+        let shown = "@eve:example.org **now** [click](https://evil.example) &lt;b&gt;x&lt;/b&gt;";
+        assert_eq!(html.matches(shown).count(), 3, "{html}");
+        assert_eq!(sent["m.mentions"], serde_json::json!({}));
     }
 }

@@ -3,14 +3,13 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use mxbot_common::{
     admin::Dispatch,
+    format::Message,
     matrix_sdk::{
         deserialized_responses::EncryptionInfo,
-        ruma::{
-            events::room::message::{OriginalSyncRoomMessageEvent, RoomMessageEventContent},
-            OwnedRoomId, OwnedTransactionId,
-        },
+        ruma::{events::room::message::OriginalSyncRoomMessageEvent, OwnedRoomId},
         Client, Room, RoomState,
     },
+    send::SendKey,
     status,
     supervise::{supervise, supervise_ticking, Alive},
     Bot,
@@ -853,6 +852,17 @@ async fn smtp_retry_loop(
     }
 }
 
+/// The notice that a mail the list never sent back went out unconfirmed, and its
+/// transaction ID (one per event: a repeat after a restart posts no second notice).
+fn delivery_notice(matrix_event_id: &str, minutes: u64) -> (Message, SendKey) {
+    let message = Message::plain(format!(
+        "⚠️ Email delivery unconfirmed\n\n📤 The mail server accepted the message for event {}.\n📭 But no copy came back from the mailing list within {} minutes.\n🔁 I did not resend it.",
+        matrix_event_id, minutes
+    ));
+    let key = SendKey::stored(format!("email-delivery-unconfirmed:{matrix_event_id}"));
+    (message, key)
+}
+
 async fn delivery_confirmation_loop(client: Client, db: Db, timeout_secs: u64, alive: Alive) {
     const NOTICE_LEASE_SECS: i64 = 300;
     // An idle round every minute.
@@ -927,16 +937,8 @@ async fn delivery_confirmation_loop(client: Client, db: Db, timeout_secs: u64, a
                 };
 
                 let minutes = timeout_secs.div_ceil(60);
-                let content = RoomMessageEventContent::text_plain(format!(
-                    "⚠️ Email delivery unconfirmed\n\n📤 The mail server accepted the message for event {}.\n📭 But no copy came back from the mailing list within {} minutes.\n🔁 I did not resend it.",
-                    notice.matrix_event_id, minutes
-                ));
-                let transaction_id = OwnedTransactionId::from(format!(
-                    "email-delivery-unconfirmed:{}",
-                    notice.matrix_event_id
-                ));
-                match mxbot_common::send::send_with_retry_txn(&room, content, &transaction_id).await
-                {
+                let (message, key) = delivery_notice(&notice.matrix_event_id, minutes);
+                match mxbot_common::send::post(&room, &message, &key).await {
                     Ok(_) => {
                         info!(
                             matrix_event_id = %notice.matrix_event_id,
@@ -1045,5 +1047,19 @@ mod tests {
         let db = Db::open(dir.path().join("email-bot.sqlite3")).unwrap();
         db.break_retry_queue();
         assert_eq!(queue_for_retry(&db, &parsed_email()).await, Handled::Again);
+    }
+
+    #[test]
+    fn what_a_delivery_notice_sends() {
+        let (message, key) = delivery_notice("$ev:example.org", 30);
+        assert_eq!(
+            message.to_json(None),
+            serde_json::json!({"msgtype": "m.text", "body": "⚠️ Email delivery unconfirmed\n\n📤 The mail server accepted the message for event $ev:example.org.\n📭 But no copy came back from the mailing list within 30 minutes.\n🔁 I did not resend it.", "m.mentions": {}})
+        );
+        let room = mxbot_common::matrix_sdk::ruma::room_id!("!any:example.org");
+        assert_eq!(
+            key.txn_in(room).as_str(),
+            "email-delivery-unconfirmed:$ev:example.org"
+        );
     }
 }
