@@ -24,6 +24,8 @@ mod email;
 mod format;
 mod html_clean;
 mod imap_sync;
+#[cfg(test)]
+mod inbound_tests;
 mod matrix_post;
 mod matrix_reply;
 mod posts;
@@ -181,28 +183,7 @@ async fn main() -> Result<()> {
         info!("No [smtp] section in config, Matrix→Email reply bridging disabled");
     }
 
-    // Room messages: admin console first; everything else outside admin
-    // direct chats may be a reply to bridge to email.
-    bot.client.add_event_handler({
-        let bot = bot.clone();
-        move |ev: OriginalSyncRoomMessageEvent, room: Room, encryption: Option<EncryptionInfo>| {
-            let bot = bot.clone();
-            let reply_state = reply_state.clone();
-            async move {
-                if room.state() == RoomState::Joined
-                    && bot.admin.handle(&room, &ev, encryption.as_ref()).await == Dispatch::Handled
-                {
-                    return;
-                }
-                if bot.admin.is_admin_dm(&room) {
-                    return;
-                }
-                if let Some(state) = reply_state {
-                    matrix_reply::handle_possible_reply(state, room, ev).await;
-                }
-            }
-        }
-    });
+    install_handlers(&bot, reply_state);
 
     // Initial sync to populate room state before processing emails (also
     // processes invites received while offline).
@@ -887,6 +868,31 @@ async fn cleanup_loop(db: Db) {
             Err(e) => error!(error = %e, "Cleanup loop: thread cleanup failed"),
         }
     }
+}
+
+/// Room messages: admin console first; everything else outside admin direct chats may be a
+/// reply to bridge to email.
+fn install_handlers(bot: &Bot, reply_state: Option<matrix_reply::ReplyState>) {
+    bot.client.add_event_handler({
+        let bot = bot.clone();
+        move |ev: OriginalSyncRoomMessageEvent, room: Room, encryption: Option<EncryptionInfo>| {
+            let bot = bot.clone();
+            let reply_state = reply_state.clone();
+            async move {
+                if room.state() == RoomState::Joined
+                    && bot.admin.handle(&room, &ev, encryption.as_ref()).await == Dispatch::Handled
+                {
+                    return;
+                }
+                if bot.admin.is_admin_dm(&room) {
+                    return;
+                }
+                if let Some(state) = reply_state {
+                    matrix_reply::handle_possible_reply(state, room, ev).await;
+                }
+            }
+        }
+    });
 }
 
 #[cfg(test)]
