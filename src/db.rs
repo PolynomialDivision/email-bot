@@ -1,8 +1,7 @@
 use anyhow::{Context, Result};
+use mxbot_common::{format::Message, outbox::sqlite as outbox};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
-use tokio::task::spawn_blocking;
 
 pub struct RouteRecord {
     pub email_message_id: String,
@@ -22,35 +21,63 @@ pub struct ConfirmationMatch {
     pub previous_status: String,
 }
 
-pub struct DeliveryNotice {
-    pub matrix_event_id: String,
-    pub room_id: String,
-}
-
 /// How long a reply being sent inline is left to that send before the retry worker may take
 /// it: well above one SMTP exchange (lettre gives each command a minute).
 pub const INLINE_SEND_GRACE_SECS: i64 = 600;
 
+/// Numbered migrations (`mxbot_common::sqlite`), applied after the tables below that every
+/// database has: never edit one that has shipped, add the next.
+const MIGRATIONS: &[(i64, &str)] = &[
+    (1, outbox::SCHEMA),
+    (2, include_str!("../migrations/002_email_posts.sql")),
+];
+
+/// The dedup key of the delivery notice for the Matrix reply `matrix_event_id`.
+pub fn notice_key(matrix_event_id: &str) -> String {
+    format!("delivery-unconfirmed:{matrix_event_id}")
+}
+
 #[derive(Clone)]
 pub struct Db {
-    conn: Arc<Mutex<Connection>>,
+    inner: mxbot_common::sqlite::Db,
 }
 
 impl Db {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let conn = Connection::open(path).context("Failed to open SQLite database")?;
+        let mut conn = Connection::open(path).context("Failed to open SQLite database")?;
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
-        let db = Self {
-            conn: Arc::new(Mutex::new(conn)),
-        };
-        db.migrate()?;
-        Ok(db)
+        migrate_tables(&conn)?;
+        mxbot_common::sqlite::migrate(&mut conn, MIGRATIONS)?;
+        Ok(Self {
+            inner: mxbot_common::sqlite::Db::from_connection(conn),
+        })
     }
 
-    fn migrate(&self) -> Result<()> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        conn.execute_batch(
-            "
+    /// The database as `mxbot_common` takes it (the outbox's store).
+    pub fn common(&self) -> mxbot_common::sqlite::Db {
+        self.inner.clone()
+    }
+
+    /// Run `f` on the connection, off the async runtime.
+    pub async fn run<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        self.inner.run(f).await
+    }
+
+    /// Run `f` on the connection here (tests).
+    #[cfg(test)]
+    pub fn with<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
+        self.inner.with(f)
+    }
+}
+
+/// The tables every database has had since before numbered migrations (an older image keeps
+/// creating them like this, and reads nothing else).
+pub(crate) fn migrate_tables(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "
             CREATE TABLE IF NOT EXISTS seen_emails (
                 uid INTEGER NOT NULL,
                 mailbox TEXT NOT NULL,
@@ -106,40 +133,40 @@ impl Db {
             CREATE INDEX IF NOT EXISTS idx_routes_email_id
                 ON message_routes(email_message_id);
             ",
-        )?;
-        // Add new columns to existing databases that were created before these were introduced.
-        // SQLite has no ADD COLUMN IF NOT EXISTS, so we silently swallow "duplicate column" errors.
-        for ddl in &[
-            "ALTER TABLE message_routes ADD COLUMN smtp_status TEXT",
-            "ALTER TABLE message_routes ADD COLUMN smtp_attempts INTEGER NOT NULL DEFAULT 0",
-            "ALTER TABLE message_routes ADD COLUMN smtp_next_retry_at INTEGER",
-            "ALTER TABLE message_routes ADD COLUMN smtp_payload TEXT",
-            "ALTER TABLE message_routes ADD COLUMN room_id TEXT",
-            "ALTER TABLE message_routes ADD COLUMN smtp_accepted_at INTEGER",
-            "ALTER TABLE message_routes ADD COLUMN list_confirmed_at INTEGER",
-            "ALTER TABLE message_routes ADD COLUMN delivery_unconfirmed_at INTEGER",
-            "ALTER TABLE message_routes ADD COLUMN delivery_notice_claimed_at INTEGER",
-            "ALTER TABLE message_routes ADD COLUMN delivery_notice_sent_at INTEGER",
-        ] {
-            let _ = conn.execute(ddl, []);
-        }
-        Ok(())
+    )?;
+    // Add new columns to existing databases that were created before these were introduced.
+    // SQLite has no ADD COLUMN IF NOT EXISTS, so we silently swallow "duplicate column" errors.
+    for ddl in &[
+        "ALTER TABLE message_routes ADD COLUMN smtp_status TEXT",
+        "ALTER TABLE message_routes ADD COLUMN smtp_attempts INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE message_routes ADD COLUMN smtp_next_retry_at INTEGER",
+        "ALTER TABLE message_routes ADD COLUMN smtp_payload TEXT",
+        "ALTER TABLE message_routes ADD COLUMN room_id TEXT",
+        "ALTER TABLE message_routes ADD COLUMN smtp_accepted_at INTEGER",
+        "ALTER TABLE message_routes ADD COLUMN list_confirmed_at INTEGER",
+        "ALTER TABLE message_routes ADD COLUMN delivery_unconfirmed_at INTEGER",
+        "ALTER TABLE message_routes ADD COLUMN delivery_notice_claimed_at INTEGER",
+        "ALTER TABLE message_routes ADD COLUMN delivery_notice_sent_at INTEGER",
+    ] {
+        let _ = conn.execute(ddl, []);
     }
+    Ok(())
+}
 
+impl Db {
     pub async fn uid_seen(&self, mailbox: &str, uid: u32) -> Result<bool> {
-        let conn = Arc::clone(&self.conn);
         let mailbox = mailbox.to_owned();
-        spawn_blocking(move || {
-            let conn = conn.lock().unwrap_or_else(|e| e.into_inner());
-            let count: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM seen_emails WHERE uid = ?1 AND mailbox = ?2",
-                params![uid, mailbox],
-                |row| row.get(0),
-            )?;
-            Ok::<bool, anyhow::Error>(count > 0)
-        })
-        .await
-        .context("spawn_blocking uid_seen")?
+        self.inner
+            .run(move |conn| {
+                let count: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM seen_emails WHERE uid = ?1 AND mailbox = ?2",
+                    params![uid, mailbox],
+                    |row| row.get(0),
+                )?;
+                Ok::<bool, anyhow::Error>(count > 0)
+            })
+            .await
+            .context("uid_seen")
     }
 
     pub async fn mark_uid_seen(
@@ -148,41 +175,39 @@ impl Db {
         uid: u32,
         message_id: Option<&str>,
     ) -> Result<()> {
-        let conn = Arc::clone(&self.conn);
         let mailbox = mailbox.to_owned();
         let message_id = message_id.map(str::to_owned);
         let now = chrono::Utc::now().timestamp();
-        spawn_blocking(move || {
-            let conn = conn.lock().unwrap_or_else(|e| e.into_inner());
-            conn.execute(
-                "INSERT OR IGNORE INTO seen_emails (uid, mailbox, message_id, processed_at) VALUES (?1, ?2, ?3, ?4)",
-                params![uid, mailbox, message_id, now],
-            )?;
-            Ok::<(), anyhow::Error>(())
-        })
-        .await
-        .context("spawn_blocking mark_uid_seen")?
+        self.inner
+            .run(move |conn| {
+                conn.execute(
+                    "INSERT OR IGNORE INTO seen_emails (uid, mailbox, message_id, processed_at) VALUES (?1, ?2, ?3, ?4)",
+                    params![uid, mailbox, message_id, now],
+                )?;
+                Ok::<(), anyhow::Error>(())
+                })
+            .await
+            .context("mark_uid_seen")
     }
 
     pub async fn get_thread_root(&self, message_id: &str) -> Result<Option<(String, String)>> {
-        let conn = Arc::clone(&self.conn);
         let message_id = message_id.to_owned();
-        spawn_blocking(move || {
-            let conn = conn.lock().unwrap_or_else(|e| e.into_inner());
-            let mut stmt = conn.prepare(
-                "SELECT matrix_event_id, thread_root_id FROM thread_map WHERE message_id = ?1",
-            )?;
-            let result = stmt.query_row(params![message_id], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            });
-            match result {
-                Ok(row) => Ok(Some(row)),
-                Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-                Err(e) => Err(anyhow::anyhow!(e)),
-            }
-        })
-        .await
-        .context("spawn_blocking get_thread_root")?
+        self.inner
+            .run(move |conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT matrix_event_id, thread_root_id FROM thread_map WHERE message_id = ?1",
+                )?;
+                let result = stmt.query_row(params![message_id], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                });
+                match result {
+                    Ok(row) => Ok(Some(row)),
+                    Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+                    Err(e) => Err(anyhow::anyhow!(e)),
+                }
+            })
+            .await
+            .context("get_thread_root")
     }
 
     pub async fn store_thread(
@@ -192,129 +217,75 @@ impl Db {
         thread_root_id: &str,
         mailbox: &str,
     ) -> Result<()> {
-        let conn = Arc::clone(&self.conn);
         let message_id = message_id.to_owned();
         let matrix_event_id = matrix_event_id.to_owned();
         let thread_root_id = thread_root_id.to_owned();
         let mailbox = mailbox.to_owned();
-        let now = chrono::Utc::now().timestamp();
-        spawn_blocking(move || {
-            let conn = conn.lock().unwrap_or_else(|e| e.into_inner());
-            conn.execute(
-                "INSERT OR REPLACE INTO thread_map (message_id, matrix_event_id, thread_root_id, mailbox, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![message_id, matrix_event_id, thread_root_id, mailbox, now],
-            )?;
-            Ok::<(), anyhow::Error>(())
-        })
-        .await
-        .context("spawn_blocking store_thread")?
+        self.inner
+            .run(move |conn| {
+                store_thread(
+                    conn,
+                    &message_id,
+                    &matrix_event_id,
+                    &thread_root_id,
+                    &mailbox,
+                )
+            })
+            .await
+            .context("store_thread")
+    }
+
+    /// The first email of the thread `message_id` is in, if it waits in `email_posts` (not
+    /// posted yet, or posted lately): its Message-ID.
+    pub async fn kept_thread_root(&self, message_id: &str) -> Result<Option<String>> {
+        let message_id = message_id.to_owned();
+        self.inner
+            .run(move |conn| {
+                Ok(conn
+                    .query_row(
+                        "SELECT coalesce(thread_root, message_id) FROM email_posts \
+                         WHERE message_id = ?1 ORDER BY created_at LIMIT 1",
+                        [message_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?)
+            })
+            .await
+            .context("kept_thread_root")
     }
 
     pub async fn get_last_uid(&self, mailbox: &str) -> Result<u32> {
-        let conn = Arc::clone(&self.conn);
         let key = format!("last_uid:{}", mailbox);
-        spawn_blocking(move || {
-            let conn = conn.lock().unwrap_or_else(|e| e.into_inner());
-            let result = conn.query_row(
-                "SELECT value FROM meta WHERE key = ?1",
-                params![key],
-                |row| row.get::<_, String>(0),
-            );
-            match result {
-                Ok(val) => Ok(val.parse::<u32>().unwrap_or(0)),
-                Err(rusqlite::Error::QueryReturnedNoRows) => Ok(0),
-                Err(e) => Err(anyhow::anyhow!(e)),
-            }
-        })
-        .await
-        .context("spawn_blocking get_last_uid")?
+        self.inner
+            .run(move |conn| {
+                let result = conn.query_row(
+                    "SELECT value FROM meta WHERE key = ?1",
+                    params![key],
+                    |row| row.get::<_, String>(0),
+                );
+                match result {
+                    Ok(val) => Ok(val.parse::<u32>().unwrap_or(0)),
+                    Err(rusqlite::Error::QueryReturnedNoRows) => Ok(0),
+                    Err(e) => Err(anyhow::anyhow!(e)),
+                }
+            })
+            .await
+            .context("get_last_uid")
     }
 
     pub async fn set_last_uid(&self, mailbox: &str, uid: u32) -> Result<()> {
-        let conn = Arc::clone(&self.conn);
         let key = format!("last_uid:{}", mailbox);
         let value = uid.to_string();
-        spawn_blocking(move || {
-            let conn = conn.lock().unwrap_or_else(|e| e.into_inner());
-            conn.execute(
-                "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
-                params![key, value],
-            )?;
-            Ok::<(), anyhow::Error>(())
-        })
-        .await
-        .context("spawn_blocking set_last_uid")?
-    }
-
-    pub async fn push_retry(&self, payload_json: &str) -> Result<()> {
-        let conn = Arc::clone(&self.conn);
-        let payload = payload_json.to_owned();
-        let now = chrono::Utc::now().timestamp();
-        // first retry after 60 seconds
-        let next_retry_at = now + 60;
-        spawn_blocking(move || {
-            let conn = conn.lock().unwrap_or_else(|e| e.into_inner());
-            conn.execute(
-                "INSERT INTO retry_queue (payload, attempts, next_retry_at, created_at) VALUES (?1, 0, ?2, ?3)",
-                params![payload, next_retry_at, now],
-            )?;
-            Ok::<(), anyhow::Error>(())
-        })
-        .await
-        .context("spawn_blocking push_retry")?
-    }
-
-    pub async fn pop_retry(&self, limit: usize) -> Result<Vec<(i64, String, i64)>> {
-        let conn = Arc::clone(&self.conn);
-        let now = chrono::Utc::now().timestamp();
-        spawn_blocking(move || {
-            let conn = conn.lock().unwrap_or_else(|e| e.into_inner());
-            let mut stmt = conn.prepare(
-                "SELECT id, payload, attempts FROM retry_queue WHERE next_retry_at <= ?1 ORDER BY next_retry_at ASC LIMIT ?2",
-            )?;
-            let rows = stmt.query_map(params![now, limit as i64], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?))
-            })?;
-            let mut results = Vec::new();
-            for row in rows {
-                results.push(row?);
-            }
-            Ok::<Vec<(i64, String, i64)>, anyhow::Error>(results)
-        })
-        .await
-        .context("spawn_blocking pop_retry")?
-    }
-
-    pub async fn ack_retry(&self, id: i64) -> Result<()> {
-        let conn = Arc::clone(&self.conn);
-        spawn_blocking(move || {
-            let conn = conn.lock().unwrap_or_else(|e| e.into_inner());
-            conn.execute("DELETE FROM retry_queue WHERE id = ?1", params![id])?;
-            Ok::<(), anyhow::Error>(())
-        })
-        .await
-        .context("spawn_blocking ack_retry")?
-    }
-
-    pub async fn fail_retry(&self, id: i64, next_retry_at: i64) -> Result<()> {
-        let conn = Arc::clone(&self.conn);
-        spawn_blocking(move || {
-            let conn = conn.lock().unwrap_or_else(|e| e.into_inner());
-            conn.execute(
-                "UPDATE retry_queue SET attempts = attempts + 1, next_retry_at = ?1 WHERE id = ?2",
-                params![next_retry_at, id],
-            )?;
-            Ok::<(), anyhow::Error>(())
-        })
-        .await
-        .context("spawn_blocking fail_retry")?
-    }
-
-    /// Mails waiting in the retry queue and the creation time (Unix seconds) of the oldest,
-    /// for the status file.
-    pub async fn retry_queue_stats(&self) -> Result<(u64, Option<i64>)> {
-        self.queue_stats("SELECT COUNT(*), MIN(created_at) FROM retry_queue")
+        self.inner
+            .run(move |conn| {
+                conn.execute(
+                    "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+                    params![key, value],
+                )?;
+                Ok::<(), anyhow::Error>(())
+            })
             .await
+            .context("set_last_uid")
     }
 
     /// Matrix replies waiting for SMTP delivery (pending or failed, still retried) and the
@@ -330,98 +301,44 @@ impl Db {
     }
 
     async fn queue_stats(&self, sql: &'static str) -> Result<(u64, Option<i64>)> {
-        let conn = Arc::clone(&self.conn);
-        spawn_blocking(move || {
-            let conn = conn.lock().unwrap_or_else(|e| e.into_inner());
-            let (count, oldest) = conn.query_row(sql, [], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?))
-            })?;
-            Ok::<(u64, Option<i64>), anyhow::Error>((count.max(0) as u64, oldest))
-        })
-        .await
-        .context("spawn_blocking queue_stats")?
-    }
-
-    /// Rows in the retry queue (tests).
-    #[cfg(test)]
-    pub fn retry_queue_len(&self) -> i64 {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        conn.query_row("SELECT COUNT(*) FROM retry_queue", [], |row| row.get(0))
-            .unwrap()
-    }
-
-    /// Everything in the retry queue is due now (tests).
-    #[cfg(test)]
-    pub fn make_retries_due(&self) {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        conn.execute("UPDATE retry_queue SET next_retry_at = 0", [])
-            .unwrap();
-    }
-
-    /// Makes every write to the retry queue fail (tests).
-    #[cfg(test)]
-    pub fn break_retry_queue(&self) {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        conn.execute_batch("DROP TABLE retry_queue").unwrap();
-    }
-
-    pub async fn store_route(
-        &self,
-        matrix_event_id: &str,
-        email_message_id: &str,
-        thread_root_email_message_id: Option<&str>,
-        subject: Option<&str>,
-        origin: &str,
-    ) -> Result<()> {
-        let conn = Arc::clone(&self.conn);
-        let matrix_event_id = matrix_event_id.to_owned();
-        let email_message_id = email_message_id.to_owned();
-        let thread_root_email_message_id = thread_root_email_message_id.map(str::to_owned);
-        let subject = subject.map(str::to_owned);
-        let origin = origin.to_owned();
-        let now = chrono::Utc::now().timestamp();
-        spawn_blocking(move || {
-            let conn = conn.lock().unwrap_or_else(|e| e.into_inner());
-            conn.execute(
-                "INSERT OR REPLACE INTO message_routes \
-                 (matrix_event_id, email_message_id, thread_root_email_message_id, subject, origin, created_at) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![matrix_event_id, email_message_id, thread_root_email_message_id, subject, origin, now],
-            )?;
-            Ok::<(), anyhow::Error>(())
-        })
-        .await
-        .context("spawn_blocking store_route")?
+        self.inner
+            .run(move |conn| {
+                let (count, oldest) = conn.query_row(sql, [], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?))
+                })?;
+                Ok::<(u64, Option<i64>), anyhow::Error>((count.max(0) as u64, oldest))
+            })
+            .await
+            .context("queue_stats")
     }
 
     pub async fn get_route_by_matrix_event(
         &self,
         matrix_event_id: &str,
     ) -> Result<Option<RouteRecord>> {
-        let conn = Arc::clone(&self.conn);
         let matrix_event_id = matrix_event_id.to_owned();
-        spawn_blocking(move || {
-            let conn = conn.lock().unwrap_or_else(|e| e.into_inner());
-            let mut stmt = conn.prepare(
-                "SELECT email_message_id, thread_root_email_message_id, subject, origin \
-                 FROM message_routes WHERE matrix_event_id = ?1",
-            )?;
-            let result = stmt.query_row(params![matrix_event_id], |row| {
-                Ok(RouteRecord {
-                    email_message_id: row.get(0)?,
-                    thread_root_email_message_id: row.get(1)?,
-                    subject: row.get(2)?,
-                    origin: row.get(3)?,
-                })
-            });
-            match result {
-                Ok(r) => Ok(Some(r)),
-                Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-                Err(e) => Err(anyhow::anyhow!(e)),
-            }
-        })
-        .await
-        .context("spawn_blocking get_route_by_matrix_event")?
+        self.inner
+            .run(move |conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT email_message_id, thread_root_email_message_id, subject, origin \
+                     FROM message_routes WHERE matrix_event_id = ?1",
+                )?;
+                let result = stmt.query_row(params![matrix_event_id], |row| {
+                    Ok(RouteRecord {
+                        email_message_id: row.get(0)?,
+                        thread_root_email_message_id: row.get(1)?,
+                        subject: row.get(2)?,
+                        origin: row.get(3)?,
+                    })
+                });
+                match result {
+                    Ok(r) => Ok(Some(r)),
+                    Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+                    Err(e) => Err(anyhow::anyhow!(e)),
+                }
+            })
+            .await
+            .context("get_route_by_matrix_event")
     }
 
     /// Insert a pending Matrix→Email route before attempting SMTP.
@@ -439,7 +356,6 @@ impl Db {
         subject: Option<&str>,
         smtp_payload: &str,
     ) -> Result<()> {
-        let conn = Arc::clone(&self.conn);
         let matrix_event_id = matrix_event_id.to_owned();
         let room_id = room_id.to_owned();
         let our_message_id = our_message_id.to_owned();
@@ -447,321 +363,339 @@ impl Db {
         let subject = subject.map(str::to_owned);
         let smtp_payload = smtp_payload.to_owned();
         let now = chrono::Utc::now().timestamp();
-        spawn_blocking(move || {
-            let conn = conn.lock().unwrap_or_else(|e| e.into_inner());
-            conn.execute(
-                "INSERT OR IGNORE INTO message_routes \
-                 (matrix_event_id, email_message_id, thread_root_email_message_id, \
-                  subject, origin, smtp_status, smtp_attempts, smtp_payload, room_id, created_at, \
-                  smtp_next_retry_at) \
-                 VALUES (?1, ?2, ?3, ?4, 'matrix', 'pending', 0, ?5, ?6, ?7, ?8)",
-                params![
-                    matrix_event_id,
-                    our_message_id,
-                    thread_root_email_message_id,
-                    subject,
-                    smtp_payload,
-                    room_id,
-                    now,
-                    now + INLINE_SEND_GRACE_SECS
-                ],
-            )?;
-            Ok::<(), anyhow::Error>(())
-        })
-        .await
-        .context("spawn_blocking store_matrix_reply_pending")?
+        self.inner
+            .run(move |conn| {
+                conn.execute(
+                    "INSERT OR IGNORE INTO message_routes \
+                     (matrix_event_id, email_message_id, thread_root_email_message_id, \
+                      subject, origin, smtp_status, smtp_attempts, smtp_payload, room_id, created_at, \
+                      smtp_next_retry_at) \
+                     VALUES (?1, ?2, ?3, ?4, 'matrix', 'pending', 0, ?5, ?6, ?7, ?8)",
+                    params![
+                        matrix_event_id,
+                        our_message_id,
+                        thread_root_email_message_id,
+                        subject,
+                        smtp_payload,
+                        room_id,
+                        now,
+                        now + INLINE_SEND_GRACE_SECS
+                    ],
+                )?;
+                Ok::<(), anyhow::Error>(())
+                })
+            .await
+            .context("store_matrix_reply_pending")
     }
 
     pub async fn mark_route_smtp_accepted(&self, matrix_event_id: &str) -> Result<()> {
-        let conn = Arc::clone(&self.conn);
         let matrix_event_id = matrix_event_id.to_owned();
         let now = chrono::Utc::now().timestamp();
-        spawn_blocking(move || {
-            let conn = conn.lock().unwrap_or_else(|e| e.into_inner());
-            conn.execute(
-                "UPDATE message_routes \
-                 SET smtp_status = 'smtp_accepted', smtp_accepted_at = ?1, smtp_next_retry_at = NULL \
-                 WHERE matrix_event_id = ?2 AND smtp_status IN ('pending', 'failed', 'sent')",
-                params![now, matrix_event_id],
-            )?;
-            Ok::<(), anyhow::Error>(())
-        })
-        .await
-        .context("spawn_blocking mark_route_smtp_accepted")?
+        self.inner
+            .run(move |conn| {
+                conn.execute(
+                    "UPDATE message_routes \
+                     SET smtp_status = 'smtp_accepted', smtp_accepted_at = ?1, smtp_next_retry_at = NULL \
+                     WHERE matrix_event_id = ?2 AND smtp_status IN ('pending', 'failed', 'sent')",
+                    params![now, matrix_event_id],
+                )?;
+                Ok::<(), anyhow::Error>(())
+                })
+            .await
+            .context("mark_route_smtp_accepted")
     }
 
     /// Confirm a mailing-list echo by exact Message-ID, falling back to the
-    /// Matrix event correlation header when the list rewrites Message-ID.
+    /// Matrix event correlation header when the list rewrites Message-ID. A delivery notice
+    /// for it that still waits in the outbox is cancelled.
     pub async fn confirm_list_delivery(
         &self,
         email_message_id: &str,
         matrix_event_id: Option<&str>,
     ) -> Result<Option<ConfirmationMatch>> {
-        let conn = Arc::clone(&self.conn);
         let email_message_id = email_message_id.to_owned();
         let matrix_event_id = matrix_event_id
             .filter(|id| !id.is_empty())
             .map(str::to_owned);
         let now = chrono::Utc::now().timestamp();
-        spawn_blocking(move || {
-            let mut conn = conn.lock().unwrap_or_else(|e| e.into_inner());
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let matched = tx
-                .query_row(
-                    "SELECT matrix_event_id, smtp_status \
-                     FROM message_routes \
-                     WHERE origin = 'matrix' \
-                       AND (email_message_id = ?1 OR (?2 IS NOT NULL AND matrix_event_id = ?2)) \
-                       AND smtp_status IN ('pending', 'sent', 'smtp_accepted', 'delivery_unconfirmed') \
-                     LIMIT 1",
-                    params![email_message_id, matrix_event_id],
-                    |row| {
-                        Ok(ConfirmationMatch {
-                            matrix_event_id: row.get(0)?,
-                            previous_status: row.get(1)?,
-                        })
-                    },
-                )
-                .optional()?;
-            if let Some(ref matched) = matched {
-                tx.execute(
-                    "UPDATE message_routes \
-                     SET smtp_status = 'list_confirmed', list_confirmed_at = ?1, \
-                         delivery_notice_claimed_at = NULL \
-                     WHERE matrix_event_id = ?2",
-                    params![now, matched.matrix_event_id],
-                )?;
-            }
-            tx.commit()?;
-            Ok::<Option<ConfirmationMatch>, anyhow::Error>(matched)
-        })
-        .await
-        .context("spawn_blocking confirm_list_delivery")?
+        self.inner
+            .run(move |conn| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let matched = tx
+                    .query_row(
+                        "SELECT matrix_event_id, smtp_status \
+                         FROM message_routes \
+                         WHERE origin = 'matrix' \
+                           AND (email_message_id = ?1 OR (?2 IS NOT NULL AND matrix_event_id = ?2)) \
+                           AND smtp_status IN ('pending', 'sent', 'smtp_accepted', 'delivery_unconfirmed') \
+                         LIMIT 1",
+                        params![email_message_id, matrix_event_id],
+                        |row| {
+                            Ok(ConfirmationMatch {
+                                matrix_event_id: row.get(0)?,
+                                previous_status: row.get(1)?,
+                            })
+                        },
+                    )
+                    .optional()?;
+                if let Some(ref matched) = matched {
+                    tx.execute(
+                        "UPDATE message_routes \
+                         SET smtp_status = 'list_confirmed', list_confirmed_at = ?1, \
+                             delivery_notice_claimed_at = NULL \
+                         WHERE matrix_event_id = ?2",
+                        params![now, matched.matrix_event_id],
+                    )?;
+                    outbox::cancel(&tx, &notice_key(&matched.matrix_event_id))?;
+                }
+                tx.commit()?;
+                Ok(matched)
+            })
+            .await
+            .context("confirm_list_delivery")
     }
 
-    /// Claim one overdue delivery notice. The lease makes this idempotent
-    /// across restarts and concurrent bot instances sharing the database.
-    pub async fn claim_unconfirmed_delivery(
+    /// Queue a delivery notice for each reply the list did not send back within
+    /// `timeout_secs` (`notice` says what it says), in the transaction that marks it as
+    /// handed over: each once, also across a restart. Its count, and the event IDs of the
+    /// replies whose room ID is broken (marked, no notice).
+    pub async fn queue_unconfirmed_notices(
         &self,
         timeout_secs: i64,
-        lease_secs: i64,
-    ) -> Result<Option<DeliveryNotice>> {
-        let conn = Arc::clone(&self.conn);
+        notice: impl Fn(&str) -> Message + Send + 'static,
+    ) -> Result<(usize, Vec<String>)> {
         let now = chrono::Utc::now().timestamp();
         let cutoff = now - timeout_secs;
-        let stale_claim = now - lease_secs;
-        spawn_blocking(move || {
-            let mut conn = conn.lock().unwrap_or_else(|e| e.into_inner());
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let candidate = tx
-                .query_row(
-                    "SELECT matrix_event_id, room_id \
-                     FROM message_routes \
-                     WHERE origin = 'matrix' AND room_id IS NOT NULL \
-                       AND delivery_notice_sent_at IS NULL \
-                       AND (delivery_notice_claimed_at IS NULL OR delivery_notice_claimed_at <= ?1) \
-                       AND ((smtp_status = 'smtp_accepted' AND smtp_accepted_at <= ?2) \
-                            OR smtp_status = 'delivery_unconfirmed') \
-                     ORDER BY COALESCE(smtp_accepted_at, created_at) ASC \
-                     LIMIT 1",
-                    params![stale_claim, cutoff],
-                    |row| {
-                        Ok(DeliveryNotice {
-                            matrix_event_id: row.get(0)?,
-                            room_id: row.get(1)?,
-                        })
-                    },
-                )
-                .optional()?;
-            if let Some(ref candidate) = candidate {
-                tx.execute(
-                    "UPDATE message_routes \
-                     SET smtp_status = 'delivery_unconfirmed', \
-                         delivery_unconfirmed_at = COALESCE(delivery_unconfirmed_at, ?1), \
-                         delivery_notice_claimed_at = ?1 \
-                     WHERE matrix_event_id = ?2",
-                    params![now, candidate.matrix_event_id],
-                )?;
-            }
-            tx.commit()?;
-            Ok::<Option<DeliveryNotice>, anyhow::Error>(candidate)
-        })
-        .await
-        .context("spawn_blocking claim_unconfirmed_delivery")?
-    }
-
-    pub async fn mark_delivery_notice_sent(&self, matrix_event_id: &str) -> Result<()> {
-        self.finish_delivery_notice(matrix_event_id, true).await
-    }
-
-    pub async fn delivery_notice_is_active(&self, matrix_event_id: &str) -> Result<bool> {
-        let conn = Arc::clone(&self.conn);
-        let matrix_event_id = matrix_event_id.to_owned();
-        spawn_blocking(move || {
-            let conn = conn.lock().unwrap_or_else(|e| e.into_inner());
-            let count: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM message_routes \
-                 WHERE matrix_event_id = ?1 AND smtp_status = 'delivery_unconfirmed' \
-                   AND delivery_notice_claimed_at IS NOT NULL \
-                   AND delivery_notice_sent_at IS NULL",
-                params![matrix_event_id],
-                |row| row.get(0),
-            )?;
-            Ok::<bool, anyhow::Error>(count > 0)
-        })
-        .await
-        .context("spawn_blocking delivery_notice_is_active")?
-    }
-
-    pub async fn release_delivery_notice(&self, matrix_event_id: &str) -> Result<()> {
-        self.finish_delivery_notice(matrix_event_id, false).await
-    }
-
-    async fn finish_delivery_notice(&self, matrix_event_id: &str, sent: bool) -> Result<()> {
-        let conn = Arc::clone(&self.conn);
-        let matrix_event_id = matrix_event_id.to_owned();
-        let now = chrono::Utc::now().timestamp();
-        spawn_blocking(move || {
-            let conn = conn.lock().unwrap_or_else(|e| e.into_inner());
-            if sent {
-                conn.execute(
-                    "UPDATE message_routes \
-                     SET delivery_notice_sent_at = ?1, delivery_notice_claimed_at = NULL \
-                     WHERE matrix_event_id = ?2 AND smtp_status = 'delivery_unconfirmed'",
-                    params![now, matrix_event_id],
-                )?;
-            } else {
-                conn.execute(
-                    "UPDATE message_routes SET delivery_notice_claimed_at = NULL \
-                     WHERE matrix_event_id = ?1 AND smtp_status = 'delivery_unconfirmed'",
-                    params![matrix_event_id],
-                )?;
-            }
-            Ok::<(), anyhow::Error>(())
-        })
-        .await
-        .context("spawn_blocking finish_delivery_notice")?
+        self.inner
+            .run(move |conn| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let candidates: Vec<(String, String, bool)> = {
+                    let mut stmt = tx.prepare(
+                        "SELECT matrix_event_id, room_id, delivery_notice_claimed_at IS NOT NULL \
+                         FROM message_routes \
+                         WHERE origin = 'matrix' AND room_id IS NOT NULL \
+                           AND delivery_notice_sent_at IS NULL \
+                           AND ((smtp_status = 'smtp_accepted' AND smtp_accepted_at <= ?1) \
+                                OR smtp_status = 'delivery_unconfirmed') \
+                         ORDER BY COALESCE(smtp_accepted_at, created_at) ASC",
+                    )?;
+                    let rows = stmt
+                        .query_map(params![cutoff], |row| {
+                            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                        })?
+                        .collect::<rusqlite::Result<_>>()?;
+                    rows
+                };
+                let (mut queued, mut broken) = (0, Vec::new());
+                for (event_id, room_id, claimed_before) in candidates {
+                    match mxbot_common::matrix_sdk::ruma::OwnedRoomId::try_from(room_id) {
+                        Ok(room) => {
+                            let mut row = mxbot_common::outbox::Outgoing::new(
+                                notice_key(&event_id),
+                                &room,
+                                &notice(&event_id),
+                            );
+                            if claimed_before {
+                                // claimed by an older image, which may have posted it before
+                                // it stopped: the transaction ID it posted with
+                                row = row.send_key(&mxbot_common::send::SendKey::stored(format!(
+                                    "email-delivery-unconfirmed:{event_id}"
+                                )));
+                            }
+                            outbox::enqueue(&tx, &row)?;
+                            queued += 1;
+                        }
+                        Err(_) => broken.push(event_id.clone()),
+                    }
+                    tx.execute(
+                        "UPDATE message_routes \
+                         SET smtp_status = 'delivery_unconfirmed', \
+                             delivery_unconfirmed_at = COALESCE(delivery_unconfirmed_at, ?1), \
+                             delivery_notice_sent_at = ?1 \
+                         WHERE matrix_event_id = ?2",
+                        params![now, event_id],
+                    )?;
+                }
+                tx.commit()?;
+                Ok((queued, broken))
+            })
+            .await
+            .context("queue_unconfirmed_notices")
     }
 
     /// Increment attempt counter and schedule next retry.
     /// Records with smtp_attempts ≥ 10 are no longer returned by get_failed_smtp_routes.
     pub async fn mark_route_failed(&self, matrix_event_id: &str, next_retry_at: i64) -> Result<()> {
-        let conn = Arc::clone(&self.conn);
         let matrix_event_id = matrix_event_id.to_owned();
-        spawn_blocking(move || {
-            let conn = conn.lock().unwrap_or_else(|e| e.into_inner());
-            conn.execute(
-                "UPDATE message_routes \
-                 SET smtp_status = 'failed', \
-                     smtp_attempts = smtp_attempts + 1, \
-                     smtp_next_retry_at = ?1 \
-                 WHERE matrix_event_id = ?2 AND smtp_status IN ('pending', 'failed')",
-                params![next_retry_at, matrix_event_id],
-            )?;
-            Ok::<(), anyhow::Error>(())
-        })
-        .await
-        .context("spawn_blocking mark_route_failed")?
+        self.inner
+            .run(move |conn| {
+                conn.execute(
+                    "UPDATE message_routes \
+                     SET smtp_status = 'failed', \
+                         smtp_attempts = smtp_attempts + 1, \
+                         smtp_next_retry_at = ?1 \
+                     WHERE matrix_event_id = ?2 AND smtp_status IN ('pending', 'failed')",
+                    params![next_retry_at, matrix_event_id],
+                )?;
+                Ok::<(), anyhow::Error>(())
+            })
+            .await
+            .context("mark_route_failed")
     }
 
     /// Fetch SMTP routes eligible for (re)delivery: status is 'pending' or 'failed',
     /// attempts < 10, and next_retry_at is either NULL (a pending row written before it got
     /// one) or already past due. Covers crash-recovery of PENDING records.
     pub async fn get_failed_smtp_routes(&self, limit: usize) -> Result<Vec<SmtpRetryItem>> {
-        let conn = Arc::clone(&self.conn);
         let now = chrono::Utc::now().timestamp();
-        spawn_blocking(move || {
-            let conn = conn.lock().unwrap_or_else(|e| e.into_inner());
-            let mut stmt = conn.prepare(
-                "SELECT matrix_event_id, smtp_payload, smtp_attempts \
-                 FROM message_routes \
-                 WHERE origin = 'matrix' \
-                   AND (smtp_status = 'pending' OR smtp_status = 'failed') \
-                   AND smtp_attempts < 10 \
-                   AND (smtp_next_retry_at IS NULL OR smtp_next_retry_at <= ?1) \
-                 ORDER BY smtp_next_retry_at ASC \
-                 LIMIT ?2",
-            )?;
-            let rows = stmt.query_map(params![now, limit as i64], |row| {
-                Ok(SmtpRetryItem {
-                    matrix_event_id: row.get(0)?,
-                    smtp_payload: row.get(1)?,
-                    attempts: row.get(2)?,
-                })
-            })?;
-            let mut results = Vec::new();
-            for row in rows {
-                results.push(row?);
-            }
-            Ok::<Vec<SmtpRetryItem>, anyhow::Error>(results)
-        })
-        .await
-        .context("spawn_blocking get_failed_smtp_routes")?
+        self.inner
+            .run(move |conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT matrix_event_id, smtp_payload, smtp_attempts \
+                     FROM message_routes \
+                     WHERE origin = 'matrix' \
+                       AND (smtp_status = 'pending' OR smtp_status = 'failed') \
+                       AND smtp_attempts < 10 \
+                       AND (smtp_next_retry_at IS NULL OR smtp_next_retry_at <= ?1) \
+                     ORDER BY smtp_next_retry_at ASC \
+                     LIMIT ?2",
+                )?;
+                let rows = stmt.query_map(params![now, limit as i64], |row| {
+                    Ok(SmtpRetryItem {
+                        matrix_event_id: row.get(0)?,
+                        smtp_payload: row.get(1)?,
+                        attempts: row.get(2)?,
+                    })
+                })?;
+                let mut results = Vec::new();
+                for row in rows {
+                    results.push(row?);
+                }
+                Ok::<Vec<SmtpRetryItem>, anyhow::Error>(results)
+            })
+            .await
+            .context("get_failed_smtp_routes")
     }
 
     /// Return the earliest next_retry_at across all retriable routes (attempts < 10).
     /// NULL next_retry_at (pending, never attempted) is coalesced to 0: treated as
     /// immediately due. Returns None when there are no eligible routes at all.
     pub async fn get_next_smtp_retry_at(&self) -> Result<Option<i64>> {
-        let conn = Arc::clone(&self.conn);
-        spawn_blocking(move || {
-            let conn = conn.lock().unwrap_or_else(|e| e.into_inner());
-            let result = conn.query_row(
-                "SELECT MIN(COALESCE(smtp_next_retry_at, 0)) \
-                 FROM message_routes \
-                 WHERE origin = 'matrix' \
-                   AND (smtp_status = 'pending' OR smtp_status = 'failed') \
-                   AND smtp_attempts < 10",
-                [],
-                |row| row.get::<_, Option<i64>>(0),
-            )?;
-            Ok::<Option<i64>, anyhow::Error>(result)
-        })
-        .await
-        .context("spawn_blocking get_next_smtp_retry_at")?
+        self.inner
+            .run(move |conn| {
+                let result = conn.query_row(
+                    "SELECT MIN(COALESCE(smtp_next_retry_at, 0)) \
+                     FROM message_routes \
+                     WHERE origin = 'matrix' \
+                       AND (smtp_status = 'pending' OR smtp_status = 'failed') \
+                       AND smtp_attempts < 10",
+                    [],
+                    |row| row.get::<_, Option<i64>>(0),
+                )?;
+                Ok::<Option<i64>, anyhow::Error>(result)
+            })
+            .await
+            .context("get_next_smtp_retry_at")
     }
 
     /// Returns true for emails accepted by SMTP, including confirmed and
     /// unconfirmed list-delivery states. Used to break the echo loop.
     pub async fn is_bridge_sent_email(&self, email_message_id: &str) -> Result<bool> {
-        let conn = Arc::clone(&self.conn);
         let email_message_id = email_message_id.to_owned();
-        spawn_blocking(move || {
-            let conn = conn.lock().unwrap_or_else(|e| e.into_inner());
-            let count: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM message_routes \
-                 WHERE email_message_id = ?1 AND origin = 'matrix' \
-                   AND smtp_status IN ('sent', 'smtp_accepted', 'list_confirmed', 'delivery_unconfirmed')",
-                params![email_message_id],
-                |row| row.get(0),
-            )?;
-            Ok::<bool, anyhow::Error>(count > 0)
-        })
-        .await
-        .context("spawn_blocking is_bridge_sent_email")?
+        self.inner
+            .run(move |conn| {
+                let count: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM message_routes \
+                     WHERE email_message_id = ?1 AND origin = 'matrix' \
+                       AND smtp_status IN ('sent', 'smtp_accepted', 'list_confirmed', 'delivery_unconfirmed')",
+                    params![email_message_id],
+                    |row| row.get(0),
+                )?;
+                Ok::<bool, anyhow::Error>(count > 0)
+                })
+            .await
+            .context("is_bridge_sent_email")
     }
 
+    /// Thread mappings older than `older_than_secs`, and emails posted that long ago (their
+    /// Message-ID and thread: the parsed email went once it was out).
     pub async fn cleanup_old_threads(&self, older_than_secs: i64) -> Result<usize> {
-        let conn = Arc::clone(&self.conn);
         let cutoff = chrono::Utc::now().timestamp() - older_than_secs;
-        spawn_blocking(move || {
-            let conn = conn.lock().unwrap_or_else(|e| e.into_inner());
-            let deleted = conn.execute(
-                "DELETE FROM thread_map WHERE created_at < ?1",
-                params![cutoff],
-            )?;
-            Ok::<usize, anyhow::Error>(deleted)
-        })
-        .await
-        .context("spawn_blocking cleanup_old_threads")?
+        self.inner
+            .run(move |conn| {
+                let deleted = conn.execute(
+                    "DELETE FROM thread_map WHERE created_at < ?1",
+                    params![cutoff],
+                )?;
+                conn.execute(
+                    "DELETE FROM email_posts WHERE payload IS NULL AND created_at < ?1",
+                    params![cutoff],
+                )?;
+                Ok::<usize, anyhow::Error>(deleted)
+            })
+            .await
+            .context("cleanup_old_threads")
     }
+}
+
+/// [`Db::store_thread`] with `conn`.
+pub fn store_thread(
+    conn: &Connection,
+    message_id: &str,
+    matrix_event_id: &str,
+    thread_root_id: &str,
+    mailbox: &str,
+) -> Result<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO thread_map (message_id, matrix_event_id, thread_root_id, mailbox, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![message_id, matrix_event_id, thread_root_id, mailbox, chrono::Utc::now().timestamp()],
+    )?;
+    Ok(())
+}
+
+/// The route of an email posted as `matrix_event_id`: a reply to that event goes to its
+/// thread by mail.
+pub fn store_route(
+    conn: &Connection,
+    matrix_event_id: &str,
+    email_message_id: &str,
+    thread_root_email_message_id: Option<&str>,
+    subject: Option<&str>,
+    origin: &str,
+) -> Result<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO message_routes \
+         (matrix_event_id, email_message_id, thread_root_email_message_id, subject, origin, created_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![matrix_event_id, email_message_id, thread_root_email_message_id, subject, origin, chrono::Utc::now().timestamp()],
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use tempfile::TempDir;
 
-    use super::Db;
+    use super::{notice_key, Db};
+    use mxbot_common::{
+        format::Message,
+        outbox::{sqlite as outbox, State},
+    };
+
+    fn notice(event: &str) -> Message {
+        Message::plain(format!("unconfirmed: {event}"))
+    }
+
+    /// Notices queued now, with a timeout of an hour.
+    async fn queue_notices(db: &Db) -> usize {
+        db.queue_unconfirmed_notices(3600, notice).await.unwrap().0
+    }
+
+    fn notice_state(db: &Db, event_id: &str) -> Option<State> {
+        db.with(|c| outbox::by_key(c, &notice_key(event_id)))
+            .unwrap()
+            .map(|row| row.state)
+    }
 
     fn test_db() -> (TempDir, Db) {
         let dir = tempfile::tempdir().unwrap();
@@ -784,22 +718,25 @@ mod tests {
     }
 
     fn make_overdue(db: &Db, event_id: &str) {
-        let conn = db.conn.lock().unwrap_or_else(|e| e.into_inner());
-        conn.execute(
-            "UPDATE message_routes SET smtp_accepted_at = ?1 WHERE matrix_event_id = ?2",
-            rusqlite::params![chrono::Utc::now().timestamp() - 7200, event_id],
-        )
+        db.with(|conn| {
+            conn.execute(
+                "UPDATE message_routes SET smtp_accepted_at = ?1 WHERE matrix_event_id = ?2",
+                rusqlite::params![chrono::Utc::now().timestamp() - 7200, event_id],
+            )?;
+            Ok(())
+        })
         .unwrap();
     }
 
     fn route_state(db: &Db, event_id: &str) -> (String, i64, String) {
-        let conn = db.conn.lock().unwrap_or_else(|e| e.into_inner());
-        conn.query_row(
-            "SELECT smtp_status, smtp_attempts, email_message_id \
-             FROM message_routes WHERE matrix_event_id = ?1",
-            [event_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
+        db.with(|conn| {
+            Ok(conn.query_row(
+                "SELECT smtp_status, smtp_attempts, email_message_id \
+                 FROM message_routes WHERE matrix_event_id = ?1",
+                [event_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?)
+        })
         .unwrap()
     }
 
@@ -812,14 +749,14 @@ mod tests {
         // the inline send is still running: the retry worker must not send it a second time
         assert!(db.get_failed_smtp_routes(10).await.unwrap().is_empty());
         // a crash before the outcome was recorded: due once its grace time is over
-        {
-            let conn = db.conn.lock().unwrap_or_else(|e| e.into_inner());
+        db.with(|conn| {
             conn.execute(
                 "UPDATE message_routes SET smtp_next_retry_at = ?1 WHERE matrix_event_id = '$a'",
                 rusqlite::params![chrono::Utc::now().timestamp() - 1],
-            )
-            .unwrap();
-        }
+            )?;
+            Ok(())
+        })
+        .unwrap();
         let due = db.get_failed_smtp_routes(10).await.unwrap();
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].matrix_event_id, "$a");
@@ -828,14 +765,7 @@ mod tests {
     #[tokio::test]
     async fn queues_are_counted_with_their_oldest_item() {
         let (_dir, db) = test_db();
-        assert_eq!(db.retry_queue_stats().await.unwrap(), (0, None));
         assert_eq!(db.smtp_queue_stats().await.unwrap(), (0, None));
-        let before = chrono::Utc::now().timestamp();
-        db.push_retry("{}").await.unwrap();
-        db.push_retry("{}").await.unwrap();
-        let (pending, oldest) = db.retry_queue_stats().await.unwrap();
-        assert_eq!(pending, 2);
-        assert!(oldest.unwrap() >= before);
         db.store_matrix_reply_pending("$a", "!room:example.org", "<a@x>", None, None, "{}")
             .await
             .unwrap();
@@ -859,11 +789,7 @@ mod tests {
             .unwrap();
         assert_eq!(matched.matrix_event_id, "$event");
         assert_eq!(matched.previous_status, "smtp_accepted");
-        assert!(db
-            .claim_unconfirmed_delivery(3600, 300)
-            .await
-            .unwrap()
-            .is_none());
+        assert_eq!(queue_notices(&db).await, 0);
     }
 
     #[tokio::test]
@@ -875,11 +801,7 @@ mod tests {
         db.confirm_list_delivery("message@example.org", None)
             .await
             .unwrap();
-        assert!(db
-            .claim_unconfirmed_delivery(3600, 300)
-            .await
-            .unwrap()
-            .is_none());
+        assert_eq!(queue_notices(&db).await, 0);
     }
 
     #[tokio::test]
@@ -910,15 +832,12 @@ mod tests {
         accepted_route(&db, "$event", "message@example.org").await;
         make_overdue(&db, "$event");
 
-        assert!(db
-            .claim_unconfirmed_delivery(3600, 300)
-            .await
-            .unwrap()
-            .is_some());
+        assert_eq!(queue_notices(&db).await, 1);
+        assert_eq!(notice_state(&db, "$event"), Some(State::Pending));
         db.confirm_list_delivery("message@example.org", None)
             .await
             .unwrap();
-        assert!(!db.delivery_notice_is_active("$event").await.unwrap());
+        assert_eq!(notice_state(&db, "$event"), Some(State::Cancelled));
     }
 
     #[tokio::test]
@@ -927,22 +846,8 @@ mod tests {
         accepted_route(&db, "$event", "message@example.org").await;
         make_overdue(&db, "$event");
 
-        assert!(db
-            .claim_unconfirmed_delivery(3600, 300)
-            .await
-            .unwrap()
-            .is_some());
-        assert!(db
-            .claim_unconfirmed_delivery(3600, 300)
-            .await
-            .unwrap()
-            .is_none());
-        db.mark_delivery_notice_sent("$event").await.unwrap();
-        assert!(db
-            .claim_unconfirmed_delivery(3600, 300)
-            .await
-            .unwrap()
-            .is_none());
+        assert_eq!(queue_notices(&db).await, 1);
+        assert_eq!(queue_notices(&db).await, 0);
     }
 
     #[tokio::test]
@@ -954,11 +859,7 @@ mod tests {
         drop(db);
 
         let reopened = Db::open(path).unwrap();
-        assert!(reopened
-            .claim_unconfirmed_delivery(3600, 300)
-            .await
-            .unwrap()
-            .is_some());
+        assert_eq!(queue_notices(&reopened).await, 1);
     }
 
     #[tokio::test]
@@ -998,11 +899,7 @@ mod tests {
             .await
             .unwrap()
             .is_none());
-        assert!(db
-            .claim_unconfirmed_delivery(3600, 300)
-            .await
-            .unwrap()
-            .is_some());
+        assert_eq!(queue_notices(&db).await, 1);
         assert_eq!(
             route_state(&db, "$event"),
             (

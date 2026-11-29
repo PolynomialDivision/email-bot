@@ -429,6 +429,29 @@ pub async fn reconstruct_thread(parsed: &mut ParsedEmail, db: &Db) {
                 parsed.thread_root = Some(thread_root_id);
                 return;
             }
+            Ok(None) => {}
+            Err(e) => {
+                warn!(
+                    message_id = %parsed.message_id,
+                    candidate = %candidate,
+                    error = %e,
+                    "thread_reconstruct: DB error looking up candidate"
+                );
+                continue;
+            }
+        }
+        // not posted yet (or lately): still waiting with the emails to post
+        match db.kept_thread_root(candidate).await {
+            Ok(Some(thread_root_id)) => {
+                debug!(
+                    message_id = %parsed.message_id,
+                    matched_candidate = %candidate,
+                    thread_root_id = %thread_root_id,
+                    "thread_reconstruct: found thread root among the emails to post"
+                );
+                parsed.thread_root = Some(thread_root_id);
+                return;
+            }
             Ok(None) => {
                 debug!(message_id = %parsed.message_id, candidate = %candidate, "thread_reconstruct: candidate not in DB");
                 continue;

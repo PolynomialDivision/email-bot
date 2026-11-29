@@ -7,9 +7,8 @@ use mxbot_common::{
     matrix_sdk::{
         deserialized_responses::EncryptionInfo,
         ruma::{events::room::message::OriginalSyncRoomMessageEvent, OwnedRoomId},
-        Client, Room, RoomState,
+        Room, RoomState,
     },
-    send::SendKey,
     status,
     supervise::{supervise, supervise_ticking, Alive},
     Bot,
@@ -27,11 +26,12 @@ mod html_clean;
 mod imap_sync;
 mod matrix_post;
 mod matrix_reply;
+mod posts;
 mod smtp_send;
 
 use config::{parse_allowed_repliers, Config, Secrets};
 use db::Db;
-use email::{ParsedEmail, RawEmail};
+use email::RawEmail;
 use imap_sync::{Fetched, Handled};
 
 fn install_panic_hook() {
@@ -263,16 +263,23 @@ async fn main() -> Result<()> {
         imap_sync::imap_loop(imap_config, imap_password, tx, db_imap, alive)
     });
 
+    // Emails and delivery notices on their way into the rooms, kept across a restart; one a
+    // stop interrupted while it was being sent goes again with its transaction ID.
+    let outbox = posts::outbox(&db);
+    outbox.reconcile().await.context("Reading the outbox")?;
+
     let db_sender = db.clone();
     let bot_sender = bot.clone();
     let limits_sender = limits_config.clone();
     let mailing_list_sender = mailing_list_config.clone();
+    let outbox_sender = outbox.clone();
     let _send_handle = supervise(
         "matrix send",
         matrix_send_loop(
             bot_sender,
             rx,
             db_sender,
+            outbox_sender,
             mailing_list_sender,
             limits_sender,
         ),
@@ -281,12 +288,20 @@ async fn main() -> Result<()> {
     let db_cleanup = db.clone();
     let _cleanup_handle = supervise("cleanup", cleanup_loop(db_cleanup));
 
-    let db_retry = db.clone();
-    let bot_retry = bot.clone();
-    let limits_retry = limits_config.clone();
-    let _retry_handle = supervise_ticking("email retry", Duration::from_secs(45 * 60), |alive| {
-        retry_loop(bot_retry, db_retry, limits_retry, alive)
-    });
+    let db_outbox = db.clone();
+    let bot_outbox = bot.clone();
+    let limits_outbox = limits_config.clone();
+    let outbox_loop_outbox = outbox.clone();
+    let _outbox_handle =
+        supervise_ticking("matrix outbox", Duration::from_secs(45 * 60), |alive| {
+            outbox_loop(
+                bot_outbox,
+                db_outbox,
+                outbox_loop_outbox,
+                limits_outbox,
+                alive,
+            )
+        });
 
     let _smtp_retry_handle =
         if let (Some(smtp_cfg), Some(smtp_pw)) = (smtp_config_opt, secrets.smtp_password.clone()) {
@@ -309,14 +324,14 @@ async fn main() -> Result<()> {
             "Spawning mailing-list confirmation monitor"
         );
         let db_confirmation = db.clone();
-        let client_confirmation = bot.client.clone();
+        let outbox_confirmation = outbox.clone();
         Some(supervise_ticking(
             "delivery confirmation",
             Duration::from_secs(15 * 60),
             |alive| {
                 delivery_confirmation_loop(
-                    client_confirmation,
                     db_confirmation,
+                    outbox_confirmation,
                     timeout_secs,
                     alive,
                 )
@@ -395,19 +410,23 @@ async fn matrix_send_loop(
     bot: Bot,
     mut rx: mpsc::Receiver<Fetched>,
     db: Db,
+    outbox: posts::Outbox,
     mailing_list_config: config::MailingListConfig,
     limits: config::LimitsConfig,
 ) {
     info!("Matrix send loop: ready, waiting for emails");
     while let Some(Fetched { raw, handled }) = rx.recv().await {
         let outcome = handle_email(&bot, &raw, &db, &mailing_list_config, &limits).await;
+        if outcome == Handled::Done {
+            outbox.wake();
+        }
         // The IMAP side waits for this and marks the UID seen only when it is Done.
         let _ = handled.send(outcome);
     }
     warn!("Matrix send loop: channel closed, IMAP sync task may have exited");
 }
 
-/// Parses, filters and posts one fetched email (or queues it for a retry).
+/// Parses, filters and keeps one fetched email to post (the outbox posts it).
 async fn handle_email(
     bot: &Bot,
     raw: &RawEmail,
@@ -520,55 +539,33 @@ async fn handle_email(
         "Thread reconstruction complete"
     );
 
-    let t_post = std::time::Instant::now();
-    if let Err(e) = matrix_post::post_email(bot, &parsed, db, limits).await {
+    let rooms: Vec<OwnedRoomId> = bot
+        .broadcast_rooms()
+        .iter()
+        .map(|room| room.room_id().to_owned())
+        .collect();
+    if rooms.is_empty() {
+        // Kept, and posted once the bot is in a room.
         warn!(
             uid = uid,
             message_id = %parsed.message_id,
-            error = %e,
-            error_chain = ?e,
-            "Failed to post email to Matrix: adding to retry queue"
+            "No joined room to post the email to (check the bot's invite): kept until there is one"
         );
-        return queue_for_retry(db, &parsed).await;
     }
-    debug!(
-        uid = uid,
-        message_id = %parsed.message_id,
-        elapsed_ms = t_post.elapsed().as_millis(),
-        "Email posted to Matrix"
-    );
-    Handled::Done
-}
-
-/// Puts an email that could not be posted into the retry queue. `Again` when that fails
-/// too: the UID then stays unseen and IMAP fetches the email again next cycle.
-async fn queue_for_retry(db: &Db, parsed: &ParsedEmail) -> Handled {
-    let uid = parsed.uid;
-    match serde_json::to_string(parsed) {
-        Ok(payload) => match db.push_retry(&payload).await {
-            Err(db_err) => {
-                error!(
-                    uid = uid,
-                    message_id = %parsed.message_id,
-                    error = %db_err,
-                    "Failed to push to retry queue: fetching the email again next cycle"
-                );
-                Handled::Again
-            }
-            Ok(()) => {
-                debug!(uid = uid, message_id = %parsed.message_id, "Email added to retry queue");
-                Handled::Done
-            }
-        },
+    match posts::keep(db, &parsed, limits, rooms).await {
+        Ok(new) => {
+            debug!(uid = uid, message_id = %parsed.message_id, new, "Email kept to post");
+            Handled::Done
+        }
         Err(e) => {
-            // Would fail the same way next time: fetching it again does not help.
+            // The UID stays unseen: IMAP fetches the email again next cycle.
             error!(
                 uid = uid,
                 message_id = %parsed.message_id,
                 error = %e,
-                "Failed to serialize email for retry: email lost"
+                "Failed to keep the email to post: fetching it again next cycle"
             );
-            Handled::Done
+            Handled::Again
         }
     }
 }
@@ -626,102 +623,67 @@ fn report_queue(name: &str, stats: Result<(u64, Option<i64>)>) {
     }
 }
 
-const RETRY_POLL: Duration = Duration::from_secs(300);
+/// How often the outbox is looked at without a new email (a row waiting for the homeserver,
+/// or for a room).
+const OUTBOX_CHECK: Duration = Duration::from_secs(30);
 
-async fn retry_loop(bot: Bot, db: Db, limits: config::LimitsConfig, alive: Alive) {
-    info!("Email retry loop: started (poll interval: 300s)");
-    alive.expect_every(RETRY_POLL);
+/// Posts what the outbox holds (emails and delivery notices), for as long as the bot runs:
+/// whenever an email was kept, at least every [`OUTBOX_CHECK`].
+async fn outbox_loop(
+    bot: Bot,
+    db: Db,
+    outbox: posts::Outbox,
+    limits: config::LimitsConfig,
+    alive: Alive,
+) {
+    info!("Outbox: started");
+    alive.expect_every(OUTBOX_CHECK);
+    let sender = posts::EmailSender {
+        db: db.clone(),
+        limits: limits.clone(),
+    };
     loop {
-        report_queue("email retry", db.retry_queue_stats().await);
-        sleep(RETRY_POLL).await;
         alive.tick();
-        debug!("Email retry loop: polling queue");
-
-        let mut round = Round::Idle;
-        match db.pop_retry(10).await {
+        let rooms = bot
+            .broadcast_rooms()
+            .iter()
+            .map(|room| room.room_id().to_owned())
+            .collect();
+        if let Err(e) = posts::fan_out(&db, &limits, rooms).await {
+            error!(error = %e, "Outbox: could not queue the kept emails");
+        }
+        let done = match outbox.deliver_with(&bot.client, &sender).await {
+            Ok(round) => posts::after_round(&db, &outbox, round).await,
+            Err(e) => Err(e),
+        };
+        match done {
+            Ok(done) => outbox_round(&done).report(&alive),
             Err(e) => {
-                error!(error = %e, "Email retry loop: failed to poll retry queue");
-                alive.failed(format!("polling the retry queue: {e:#}"));
-                continue;
-            }
-            Ok(items) => {
-                if items.is_empty() {
-                    debug!("Email retry loop: queue empty");
-                    alive.idle();
-                    continue;
-                }
-                info!(count = items.len(), "Email retry loop: processing items");
-                for (id, payload, attempts) in items {
-                    let parsed: ParsedEmail = match serde_json::from_str(&payload) {
-                        Ok(p) => p,
-                        Err(e) => {
-                            error!(
-                                retry_id = id,
-                                error = %e,
-                                "Email retry loop: corrupt payload, discarding"
-                            );
-                            db.ack_retry(id).await.ok();
-                            round = round
-                                .and(Round::GaveUp("a corrupt retry payload discarded".into()));
-                            continue;
-                        }
-                    };
-
-                    if attempts >= 10 {
-                        warn!(
-                            retry_id = id,
-                            message_id = %parsed.message_id,
-                            attempts = attempts,
-                            "Email retry loop: max attempts reached, dropping"
-                        );
-                        db.ack_retry(id).await.ok();
-                        round = round.and(Round::GaveUp("a mail dropped after 10 attempts".into()));
-                        continue;
-                    }
-
-                    info!(
-                        retry_id = id,
-                        message_id = %parsed.message_id,
-                        attempt = attempts + 1,
-                        max_attempts = 10,
-                        "Email retry loop: retrying post"
-                    );
-                    let t = std::time::Instant::now();
-                    match matrix_post::post_email(&bot, &parsed, &db, &limits).await {
-                        Ok(()) => {
-                            info!(
-                                retry_id = id,
-                                message_id = %parsed.message_id,
-                                attempt = attempts + 1,
-                                elapsed_ms = t.elapsed().as_millis(),
-                                "Email retry loop: retry succeeded"
-                            );
-                            db.ack_retry(id).await.ok();
-                            round = round.and(Round::Ok);
-                        }
-                        Err(e) => {
-                            let backoff_secs = (60u64 * (1u64 << attempts.min(10))).min(3600);
-                            let next_retry_at =
-                                chrono::Utc::now().timestamp() + backoff_secs as i64;
-                            warn!(
-                                retry_id = id,
-                                message_id = %parsed.message_id,
-                                attempt = attempts + 1,
-                                max_attempts = 10,
-                                backoff_secs = backoff_secs,
-                                error = %e,
-                                error_chain = ?e,
-                                "Email retry loop: retry failed, backoff {}s", backoff_secs
-                            );
-                            db.fail_retry(id, next_retry_at).await.ok();
-                            round = round.and(Round::Failed(format!("posting a mail: {e:#}")));
-                        }
-                    }
-                }
+                error!(error = %e, "Outbox: a round failed");
+                alive.failed(format!("posting from the outbox: {e:#}"));
             }
         }
-        round.report(&alive);
+        outbox.wait(OUTBOX_CHECK).await;
     }
+}
+
+/// A delivery round for the status file: a row given up, one that waits, something sent, or
+/// nothing to do.
+fn outbox_round(done: &posts::Done) -> Round {
+    let mut round = if done.sent > 0 {
+        Round::Ok
+    } else {
+        Round::Idle
+    };
+    if let Some(reason) = &done.waiting {
+        round = round.and(Round::Failed(format!("posting a mail: {reason}")));
+    }
+    if let Some((_, reason)) = done.gave_up.first() {
+        round = round.and(Round::GaveUp(format!(
+            "a mail not posted, given up: {reason}"
+        )));
+    }
+    round
 }
 
 async fn smtp_retry_loop(
@@ -854,135 +816,61 @@ async fn smtp_retry_loop(
     }
 }
 
-/// The notice that a mail the list never sent back went out unconfirmed, and its
-/// transaction ID (one per event: a repeat after a restart posts no second notice).
-fn delivery_notice(matrix_event_id: &str, minutes: u64) -> (Message, SendKey) {
-    let message = Message::plain(format!(
+/// The notice that a mail the list never sent back went out unconfirmed (queued once per
+/// event, [`Db::queue_unconfirmed_notices`]).
+fn delivery_notice(matrix_event_id: &str, minutes: u64) -> Message {
+    Message::plain(format!(
         "⚠️ Email delivery unconfirmed\n\n📤 The mail server accepted the message for event {}.\n📭 But no copy came back from the mailing list within {} minutes.\n🔁 I did not resend it.",
         matrix_event_id, minutes
-    ));
-    let key = SendKey::stored(format!("email-delivery-unconfirmed:{matrix_event_id}"));
-    (message, key)
+    ))
 }
 
-async fn delivery_confirmation_loop(client: Client, db: Db, timeout_secs: u64, alive: Alive) {
-    const NOTICE_LEASE_SECS: i64 = 300;
+/// Every minute: a delivery notice into the outbox for each reply the list did not send back
+/// in time (cancelled there when its copy still comes before it went out).
+async fn delivery_confirmation_loop(
+    db: Db,
+    outbox: posts::Outbox,
+    timeout_secs: u64,
+    alive: Alive,
+) {
     // An idle round every minute.
     alive.expect_every(Duration::from_secs(60));
+    let minutes = timeout_secs.div_ceil(60);
     loop {
         alive.tick();
         match db
-            .claim_unconfirmed_delivery(timeout_secs as i64, NOTICE_LEASE_SECS)
+            .queue_unconfirmed_notices(timeout_secs as i64, move |event| {
+                delivery_notice(event, minutes)
+            })
             .await
         {
-            Ok(Some(notice)) => {
-                info!(
-                    matrix_event_id = %notice.matrix_event_id,
-                    room_id = %notice.room_id,
-                    timeout_secs = timeout_secs,
-                    "Mailing-list delivery remains unconfirmed: notice claimed"
-                );
-
-                match db.delivery_notice_is_active(&notice.matrix_event_id).await {
-                    Ok(false) => {
-                        info!(
-                            matrix_event_id = %notice.matrix_event_id,
-                            "Delivery was confirmed after notice scheduling: suppressing notice"
-                        );
-                        alive.ok();
-                        continue;
-                    }
-                    Err(e) => {
-                        warn!(
-                            matrix_event_id = %notice.matrix_event_id,
-                            error = %e,
-                            "Could not re-check delivery state: releasing notice claim"
-                        );
-                        alive.failed(format!("re-checking a delivery: {e:#}"));
-                        db.release_delivery_notice(&notice.matrix_event_id)
-                            .await
-                            .ok();
-                        sleep(Duration::from_secs(60)).await;
-                        continue;
-                    }
-                    Ok(true) => {}
-                }
-
-                let room_id = match notice.room_id.parse::<OwnedRoomId>() {
-                    Ok(room_id) => room_id,
-                    Err(e) => {
-                        error!(
-                            matrix_event_id = %notice.matrix_event_id,
-                            room_id = %notice.room_id,
-                            error = %e,
-                            "Invalid room ID for delivery notice: parking notice"
-                        );
-                        alive.gave_up("a delivery notice with an invalid room ID parked");
-                        db.mark_delivery_notice_sent(&notice.matrix_event_id)
-                            .await
-                            .ok();
-                        continue;
-                    }
-                };
-                let Some(room) = client.get_room(&room_id) else {
-                    warn!(
-                        matrix_event_id = %notice.matrix_event_id,
-                        room_id = %room_id,
-                        "Room unavailable for delivery notice: releasing claim"
+            Ok((queued, broken)) => {
+                for event in &broken {
+                    error!(
+                        matrix_event_id = %event,
+                        "Invalid room ID for delivery notice: parking notice"
                     );
-                    alive.failed("the room of a delivery notice is unavailable");
-                    db.release_delivery_notice(&notice.matrix_event_id)
-                        .await
-                        .ok();
-                    sleep(Duration::from_secs(60)).await;
-                    continue;
-                };
-
-                let minutes = timeout_secs.div_ceil(60);
-                let (message, key) = delivery_notice(&notice.matrix_event_id, minutes);
-                match mxbot_common::send::post(&room, &message, &key).await {
-                    Ok(_) => {
-                        info!(
-                            matrix_event_id = %notice.matrix_event_id,
-                            room_id = %room_id,
-                            "Final delivery-unconfirmed notice posted; no resend scheduled"
-                        );
-                        if let Err(e) = db.mark_delivery_notice_sent(&notice.matrix_event_id).await
-                        {
-                            alive.failed(format!("recording a delivery notice: {e:#}"));
-                            warn!(
-                                matrix_event_id = %notice.matrix_event_id,
-                                error = %e,
-                                "Failed to persist delivery notice completion"
-                            );
-                        } else {
-                            alive.ok();
-                        }
-                    }
-                    Err(e) => {
-                        warn!(
-                            matrix_event_id = %notice.matrix_event_id,
-                            room_id = %room_id,
-                            error = %e,
-                            "Failed to post delivery-unconfirmed notice: releasing claim"
-                        );
-                        alive.failed(format!("posting a delivery notice: {e:#}"));
-                        db.release_delivery_notice(&notice.matrix_event_id)
-                            .await
-                            .ok();
-                    }
                 }
-            }
-            Ok(None) => {
-                alive.idle();
-                sleep(Duration::from_secs(60)).await;
+                if queued > 0 {
+                    info!(
+                        queued,
+                        timeout_secs = timeout_secs,
+                        "Mailing-list delivery remains unconfirmed: notice queued; no resend scheduled"
+                    );
+                    outbox.wake();
+                }
+                match (queued, broken.is_empty()) {
+                    (_, false) => alive.gave_up("a delivery notice with an invalid room ID parked"),
+                    (0, true) => alive.idle(),
+                    _ => alive.ok(),
+                }
             }
             Err(e) => {
-                error!(error = %e, "Delivery confirmation monitor failed to claim work");
-                alive.failed(format!("claiming delivery work: {e:#}"));
-                sleep(Duration::from_secs(60)).await;
+                error!(error = %e, "Delivery confirmation monitor failed to queue notices");
+                alive.failed(format!("queuing delivery notices: {e:#}"));
             }
         }
+        sleep(Duration::from_secs(60)).await;
     }
 }
 
@@ -1025,7 +913,7 @@ mod tests {
 
     use super::*;
 
-    fn parsed_email() -> ParsedEmail {
+    fn parsed_email() -> email::ParsedEmail {
         let raw = RawEmail {
             uid: 5,
             mailbox: "INBOX".to_owned(),
@@ -1036,32 +924,45 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_post_is_done_once_it_is_in_the_retry_queue() {
+    async fn an_email_is_done_once_it_is_kept_to_post_also_without_a_room() {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open(dir.path().join("email-bot.sqlite3")).unwrap();
-        assert_eq!(queue_for_retry(&db, &parsed_email()).await, Handled::Done);
-        assert_eq!(db.retry_queue_len(), 1);
+        let limits = config::LimitsConfig::default();
+        assert!(posts::keep(&db, &parsed_email(), &limits, Vec::new())
+            .await
+            .unwrap());
+        // fetched again (a restart before the UID was marked seen): kept once
+        assert!(!posts::keep(&db, &parsed_email(), &limits, Vec::new())
+            .await
+            .unwrap());
+        let kept: i64 = db
+            .with(|c| Ok(c.query_row("SELECT COUNT(*) FROM email_posts", [], |r| r.get(0))?))
+            .unwrap();
+        assert_eq!(kept, 1);
     }
 
     #[tokio::test]
-    async fn failed_post_that_cannot_be_queued_is_fetched_again() {
+    async fn an_email_that_cannot_be_kept_is_fetched_again() {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open(dir.path().join("email-bot.sqlite3")).unwrap();
-        db.break_retry_queue();
-        assert_eq!(queue_for_retry(&db, &parsed_email()).await, Handled::Again);
+        db.with(|c| Ok(c.execute_batch("DROP TABLE email_posts")?))
+            .unwrap();
+        assert!(posts::keep(
+            &db,
+            &parsed_email(),
+            &config::LimitsConfig::default(),
+            Vec::new()
+        )
+        .await
+        .is_err());
     }
 
     #[test]
     fn what_a_delivery_notice_sends() {
-        let (message, key) = delivery_notice("$ev:example.org", 30);
+        let message = delivery_notice("$ev:example.org", 30);
         assert_eq!(
             message.to_json(None),
             serde_json::json!({"msgtype": "m.text", "body": "⚠️ Email delivery unconfirmed\n\n📤 The mail server accepted the message for event $ev:example.org.\n📭 But no copy came back from the mailing list within 30 minutes.\n🔁 I did not resend it.", "m.mentions": {}})
-        );
-        let room = mxbot_common::matrix_sdk::ruma::room_id!("!any:example.org");
-        assert_eq!(
-            key.txn_in(room).as_str(),
-            "email-delivery-unconfirmed:$ev:example.org"
         );
     }
 }

@@ -1,0 +1,394 @@
+//! Emails into the rooms, through the outbox (`mxbot_common::outbox`).
+//!
+//! An email to post is a row of `email_posts` (its parsed form, until all of it went out) and,
+//! in the email's group, one outbox row per room for its text and one per attachment, queued
+//! in the same transaction. What a row says is made when it goes out ([`EmailSender`]): from
+//! the email, in the thread of its first email as posted in that room by then, also when that
+//! one went out just before in the same round. Once the text is in a room, its thread and the
+//! route for replies by mail are saved and the row acknowledged ([`after_round`]): after a
+//! restart in between, that happens then.
+//!
+//! An email kept while the bot is in no room gets its rows once it is in one ([`fan_out`]), as
+//! do the emails taken over from the old retry queue (migration 2), with that queue's tries
+//! and transaction IDs.
+
+use std::{collections::BTreeSet, sync::Arc, time::Duration};
+
+use anyhow::{Context, Result};
+use mxbot_common::{
+    format::Message,
+    matrix_sdk::{
+        ruma::{OwnedEventId, OwnedRoomId},
+        Room,
+    },
+    outbox::{
+        self,
+        sqlite::{self as store, SqliteStore},
+        Outgoing, Policy, Row, Sender, Sent,
+    },
+    send::{self, Retry, SendKey},
+};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::json;
+use tracing::{error, info, warn};
+
+use crate::{
+    config::LimitsConfig,
+    db::{self, Db},
+    email::ParsedEmail,
+    format::{fit_to_event, format_email, MAX_EVENT_CONTENT_BYTES},
+    matrix_post::{file_of, post_message, post_transaction_base, transaction_id},
+};
+
+pub type Outbox = outbox::Outbox<SqliteStore>;
+
+/// The outbox of the emails and the delivery notices (queue `email posts` in the status file):
+/// ten tries, as the retry queue had, the pause from a minute up to an hour.
+pub fn outbox(db: &Db) -> Outbox {
+    Outbox::new("email posts", SqliteStore(db.common())).with_policy(policy())
+}
+
+pub fn policy() -> Policy {
+    Policy {
+        max_attempts: Some(10),
+        backoff: Duration::from_secs(60),
+        backoff_max: Duration::from_secs(3600),
+        ..Policy::default()
+    }
+}
+
+/// The text of `email` in a room, after the limits.
+fn text_of(email: &ParsedEmail, limits: &LimitsConfig) -> (String, String) {
+    let (plain, html) = format_email(email, limits);
+    fit_to_event(plain, html, MAX_EVENT_CONTENT_BYTES)
+}
+
+/// Keep `email` to post, with its rows for `rooms` (none: later, [`fan_out`]), in one
+/// transaction. Whether it is new: the same email again (fetched again after a restart) is
+/// kept once.
+pub async fn keep(
+    db: &Db,
+    email: &ParsedEmail,
+    limits: &LimitsConfig,
+    rooms: Vec<OwnedRoomId>,
+) -> Result<bool> {
+    let (plain, _) = text_of(email, limits);
+    let key = format!("email-{}", post_transaction_base(&email.message_id, &plain));
+    let payload = serde_json::to_string(email).context("the email as JSON")?;
+    let (email, limits) = (email.clone(), limits.clone());
+    db.run(move |conn| {
+        let tx = conn.transaction()?;
+        let now = chrono::Utc::now().timestamp();
+        let added = tx.execute(
+            "INSERT OR IGNORE INTO email_posts (dedup_key, message_id, thread_root, mailbox,
+                 subject, payload, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                key,
+                email.message_id,
+                email.thread_root,
+                email.mailbox,
+                email.subject,
+                payload,
+                now
+            ],
+        )? == 1;
+        if added && !rooms.is_empty() {
+            queue_rows(&tx, &key, &email, &limits, &rooms, false)?;
+            tx.execute(
+                "UPDATE email_posts SET queued_at = ?2 WHERE dedup_key = ?1",
+                params![key, now],
+            )?;
+        }
+        tx.commit()?;
+        Ok(added)
+    })
+    .await
+}
+
+/// The outbox rows of `email` (kept as `key`) for `rooms`: its text, then each attachment
+/// within the size limit. `legacy`: the transaction IDs the retry queue sent it with.
+fn queue_rows(
+    conn: &Connection,
+    key: &str,
+    email: &ParsedEmail,
+    limits: &LimitsConfig,
+    rooms: &[OwnedRoomId],
+    legacy: bool,
+) -> Result<()> {
+    let base = legacy.then(|| post_transaction_base(&email.message_id, &text_of(email, limits).0));
+    let max_bytes = limits.effective_max_attachment_bytes();
+    for room in rooms {
+        let with_txn = |row: Outgoing, part: &str| match &base {
+            Some(base) => row.send_key(&SendKey::stored(transaction_id(base, room.as_str(), part))),
+            None => row,
+        };
+        let post = Outgoing::later(format!("{key}:{room}:post"), room)
+            .group(key)
+            .follow_up()
+            .meta(json!({ "email": key, "part": "post" }));
+        store::enqueue(conn, &with_txn(post, "post"))?;
+        for (index, attachment) in email.attachments.iter().enumerate() {
+            if attachment.data.len() > max_bytes {
+                warn!(
+                    message_id = %email.message_id,
+                    filename = %attachment.filename,
+                    bytes = attachment.data.len(),
+                    max_bytes = max_bytes,
+                    "Skipping attachment, exceeds size limit"
+                );
+                continue;
+            }
+            let part = format!("attachment-{index}");
+            let row = Outgoing::later(format!("{key}:{room}:{part}"), room)
+                .group(key)
+                .meta(json!({ "email": key, "part": "attachment", "index": index }));
+            store::enqueue(conn, &with_txn(row, &part))?;
+        }
+    }
+    Ok(())
+}
+
+/// Rows for the emails kept without any (the bot was in no room then; taken over from the
+/// retry queue), now that there are `rooms`. Their number.
+pub async fn fan_out(db: &Db, limits: &LimitsConfig, rooms: Vec<OwnedRoomId>) -> Result<usize> {
+    if rooms.is_empty() {
+        return Ok(0);
+    }
+    let limits = limits.clone();
+    db.run(move |conn| {
+        let kept: Vec<(String, String, bool, i64, Option<i64>)> = conn
+            .prepare(
+                "SELECT dedup_key, payload, legacy, attempts, next_try_at FROM email_posts
+                 WHERE queued_at IS NULL AND payload IS NOT NULL ORDER BY created_at, rowid",
+            )?
+            .query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut queued = 0;
+        for (key, payload, legacy, attempts, next_try_at) in kept {
+            let tx = conn.transaction()?;
+            let now = chrono::Utc::now().timestamp();
+            match serde_json::from_str::<ParsedEmail>(&payload) {
+                Ok(email) => {
+                    queue_rows(&tx, &key, &email, &limits, &rooms, legacy)?;
+                    if legacy {
+                        // the tries it had in the retry queue, and its wait
+                        tx.execute(
+                            "UPDATE mxbot_outbox SET attempts = ?2,
+                                 next_try_at = max(next_try_at, coalesce(?3, 0))
+                             WHERE grp = ?1",
+                            params![key, attempts, next_try_at],
+                        )?;
+                    }
+                    queued += 1;
+                }
+                Err(e) => {
+                    error!(email = %key, error = %e, "A kept email does not parse: discarded");
+                    tx.execute(
+                        "UPDATE email_posts SET payload = NULL WHERE dedup_key = ?1",
+                        [&key],
+                    )?;
+                }
+            }
+            tx.execute(
+                "UPDATE email_posts SET queued_at = ?2 WHERE dedup_key = ?1",
+                params![key, now],
+            )?;
+            tx.commit()?;
+        }
+        Ok(queued)
+    })
+    .await
+}
+
+/// The event of `thread_root`'s email in `room`: posted through the outbox (also in this
+/// round), else as the thread mapping has it (posted before the outbox, or by another room).
+fn thread_root_event(
+    conn: &Connection,
+    thread_root: Option<&str>,
+    room: &str,
+) -> Result<Option<OwnedEventId>> {
+    let Some(root) = thread_root else {
+        return Ok(None);
+    };
+    let posted: Option<String> = conn
+        .query_row(
+            "SELECT o.event_id FROM email_posts e
+             JOIN mxbot_outbox o ON o.dedup_key = e.dedup_key || ':' || ?2 || ':post'
+             WHERE e.message_id = ?1 AND o.state = 'sent' AND o.event_id IS NOT NULL
+             ORDER BY o.done_at DESC LIMIT 1",
+            params![root, room],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let event = match posted {
+        Some(event) => Some(event),
+        None => conn
+            .query_row(
+                "SELECT matrix_event_id FROM thread_map WHERE message_id = ?1",
+                [root],
+                |r| r.get(0),
+            )
+            .optional()?,
+    };
+    Ok(event.and_then(|event: String| match OwnedEventId::try_from(event.as_str()) {
+        Ok(event) => Some(event),
+        Err(e) => {
+            warn!(root_event_id = %event, error = %e, "Invalid root event ID, posting without thread relation");
+            None
+        }
+    }))
+}
+
+/// Sends the outbox rows of the emails: renders each from its email when it goes out.
+pub struct EmailSender {
+    pub db: Db,
+    pub limits: LimitsConfig,
+}
+
+impl Sender for EmailSender {
+    async fn send(&self, room: &Room, row: &Row, retry: Retry) -> Sent {
+        let (Some(key), Some(part)) = (row.meta["email"].as_str(), row.meta["part"].as_str())
+        else {
+            return Sent::Failed("an outbox row without its email".to_owned());
+        };
+        let (key, room_id) = (key.to_owned(), room.room_id().to_string());
+        let loaded = self
+            .db
+            .run(move |conn| {
+                let kept: Option<(Option<String>, Option<String>)> = conn
+                    .query_row(
+                        "SELECT payload, thread_root FROM email_posts WHERE dedup_key = ?1",
+                        [&key],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                let Some((Some(payload), thread_root)) = kept else {
+                    return Ok(None);
+                };
+                let root = thread_root_event(conn, thread_root.as_deref(), &room_id)?;
+                Ok(Some((payload, root)))
+            })
+            .await;
+        let (payload, root) = match loaded {
+            Ok(Some(loaded)) => loaded,
+            Ok(None) => return Sent::Failed("the email to post is gone".to_owned()),
+            Err(e) => return Sent::Later(format!("reading the email to post: {e:#}")),
+        };
+        let email: ParsedEmail = match serde_json::from_str(&payload) {
+            Ok(email) => email,
+            Err(e) => return Sent::Failed(format!("a corrupt email payload: {e}")),
+        };
+        let message = match part {
+            "post" => {
+                let (plain, html) = text_of(&email, &self.limits);
+                post_message(plain, html, root)
+            }
+            "attachment" => {
+                let index = row.meta["index"].as_u64().unwrap_or(u64::MAX) as usize;
+                let Some(attachment) = email.attachments.get(index) else {
+                    return Sent::Failed("an attachment the email does not have".to_owned());
+                };
+                let mime = attachment
+                    .content_type
+                    .parse()
+                    .unwrap_or(mime::APPLICATION_OCTET_STREAM);
+                Message::file(Arc::new(file_of(attachment, mime)))
+            }
+            other => return Sent::Failed(format!("an unknown part of an email: {other}")),
+        };
+        match send::post_with(room, &message, &row.send_key(), retry).await {
+            Ok(event_id) => {
+                info!(message_id = %email.message_id, room_id = %room.room_id(), %event_id, part, "Email posted");
+                Sent::Event(event_id)
+            }
+            Err(e) => Sent::Error(e),
+        }
+    }
+}
+
+/// What a delivery round did, for the status file.
+pub struct Done {
+    pub sent: usize,
+    /// Rows given up in the round: (key, why).
+    pub gave_up: Vec<(String, String)>,
+    /// Why a row waits, briefly.
+    pub waiting: Option<String>,
+}
+
+/// After a delivery round: the thread and the route of each email text now in a room (and
+/// its acknowledgement, in one transaction), and the parsed emails of which all went out
+/// dropped.
+pub async fn after_round(db: &Db, outbox: &Outbox, round: outbox::Round) -> Result<Done> {
+    let mut groups = BTreeSet::new();
+    for (row, event_id) in &round.sent {
+        groups.extend(row.group.clone());
+        if !row.follow_up {
+            continue;
+        }
+        let (Some(key), room) = (row.meta["email"].as_str(), row.room.to_string()) else {
+            continue;
+        };
+        let (key, row_key, event) = (key.to_owned(), row.key.clone(), event_id.to_string());
+        db.run(move |conn| {
+            let tx = conn.transaction()?;
+            let kept: Option<(String, Option<String>, String, String)> = tx
+                .query_row(
+                    "SELECT message_id, thread_root, mailbox, subject FROM email_posts
+                     WHERE dedup_key = ?1",
+                    [&key],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()?;
+            if let Some((message_id, thread_root, mailbox, subject)) = kept {
+                // in a thread when its first email was found, else the first of its own
+                let thread_root_id = match thread_root {
+                    Some(root) if thread_root_event(&tx, Some(&root), &room)?.is_some() => root,
+                    _ => message_id.clone(),
+                };
+                db::store_thread(&tx, &message_id, &event, &thread_root_id, &mailbox)?;
+                db::store_route(
+                    &tx,
+                    &event,
+                    &message_id,
+                    Some(&thread_root_id),
+                    Some(&subject),
+                    "email",
+                )?;
+            }
+            store::ack(&tx, &row_key)?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+        .context("saving the thread of a posted email")?;
+    }
+    let mut gave_up = Vec::new();
+    for row in round.failed.iter().chain(&round.cancelled) {
+        groups.extend(row.group.clone());
+    }
+    for row in &round.failed {
+        let reason = row.last_error.clone().unwrap_or_default();
+        error!(key = %row.key, room_id = %row.room, attempts = row.attempts, "Email not posted, given up: {reason}");
+        gave_up.push((row.key.clone(), reason));
+    }
+    for group in groups {
+        if outbox.group_done(&group).await? {
+            db.run(move |conn| {
+                conn.execute(
+                    "UPDATE email_posts SET payload = NULL WHERE dedup_key = ?1",
+                    [&group],
+                )?;
+                Ok(())
+            })
+            .await?;
+        }
+    }
+    Ok(Done {
+        sent: round.sent.len(),
+        gave_up,
+        waiting: round.error,
+    })
+}
