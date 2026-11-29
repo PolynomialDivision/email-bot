@@ -106,6 +106,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9dbc3a507a82b17ba0d98f6ce8fd6954ea0c8152e98009d36a40d8dcc8ce078a"
 
 [[package]]
+name = "assert-json-diff"
+version = "2.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "47e4f2b81832e72834d7518d8487a0396a28cc408186a2e8854c0f98011faf12"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "assert_matches"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9b34d609dfbaf33d6889b2b7106d3ca345eacad44200913df5ba02bfd31d2ba9"
+
+[[package]]
 name = "assign"
 version = "1.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -362,6 +378,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7354288c522e7e980fafd2075d63d1285794c3a6a16cdd492f189ea406e5f18b"
 
 [[package]]
+name = "cast"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "37b2a672a2cb129a2e41c10b1224bb368f9f37a2b16b612598138befd7b37eb5"
+
+[[package]]
 name = "cbc"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -609,6 +631,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ctor"
+version = "1.0.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ea691ed9f36489d087419b8b2ba3ef27d89621380b4178c73e2445a379e4e0f4"
+dependencies = [
+ "link-section",
+ "linktime-proc-macro",
+]
+
+[[package]]
 name = "ctr"
 version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -663,13 +695,31 @@ checksum = "0c03c416ed1a30fbb027ef484ba6ab6f80e1eada675e1a2b92fd673c045a1f1d"
 
 [[package]]
 name = "deadpool"
+version = "0.12.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0be2b1d1d6ec8d846f05e137292d0b89133caf95ef33695424c09568bdd39b1b"
+dependencies = [
+ "deadpool-runtime 0.1.4",
+ "lazy_static",
+ "num_cpus",
+ "tokio",
+]
+
+[[package]]
+name = "deadpool"
 version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3e98a7e119cd347f4201e1159b19831029e203e2d8b790547708e8157b4acf1e"
 dependencies = [
- "deadpool-runtime",
+ "deadpool-runtime 0.3.1",
  "tokio",
 ]
+
+[[package]]
+name = "deadpool-runtime"
+version = "0.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "092966b41edc516079bdf31ec78a2e0588d1d0c08f78b91d8307215928642b2b"
 
 [[package]]
 name = "deadpool-runtime"
@@ -686,7 +736,7 @@ version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e385cc95d3d582c328b36d1ff90feac061102b001894b555e6b465a2e0eaabbf"
 dependencies = [
- "deadpool-runtime",
+ "deadpool-runtime 0.3.1",
 ]
 
 [[package]]
@@ -1468,6 +1518,7 @@ dependencies = [
  "http",
  "http-body",
  "httparse",
+ "httpdate",
  "itoa",
  "pin-project-lite",
  "smallvec",
@@ -1871,6 +1922,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
+name = "libm"
+version = "0.2.16"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
+
+[[package]]
 name = "libsqlite3-sys"
 version = "0.39.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1880,6 +1937,18 @@ dependencies = [
  "pkg-config",
  "vcpkg",
 ]
+
+[[package]]
+name = "link-section"
+version = "0.19.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4d9aae57673c1a235149777a74d152f3210ebd3e3b13346d2cdb6809e566bd3c"
+
+[[package]]
+name = "linktime-proc-macro"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7e57c38c1e860fd37c604281cdfb1dd2216977fd76a50f85ba2f388ef3219616"
 
 [[package]]
 name = "linux-raw-sys"
@@ -2081,7 +2150,7 @@ dependencies = [
 [[package]]
 name = "matrix-sdk"
 version = "0.20.0"
-source = "git+https://github.com/PolynomialDivision/matrix-rust-sdk?branch=cleartext-mentions-0.20.0#f467efa7eca8e8e0a48b9eb8a2a870b7ad348aa0"
+source = "git+https://github.com/PolynomialDivision/matrix-rust-sdk?branch=cleartext-content-0.20.0#ecadc80a25ec412f4d0f10deb1c92e99d91bc6b8"
 dependencies = [
  "anymap3",
  "as_variant",
@@ -2107,18 +2176,21 @@ dependencies = [
  "matrix-sdk-common",
  "matrix-sdk-indexeddb",
  "matrix-sdk-sqlite",
+ "matrix-sdk-test",
  "mime",
  "mime2ext",
  "oauth2",
  "oauth2-reqwest",
  "percent-encoding",
  "pin-project-lite",
+ "regex",
  "reqwest",
  "ruma",
  "serde",
  "serde_html_form",
  "serde_json",
  "sha2 0.11.2",
+ "strass",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -2127,15 +2199,17 @@ dependencies = [
  "tracing",
  "url",
  "vodozemac",
+ "wiremock",
  "zeroize",
 ]
 
 [[package]]
 name = "matrix-sdk-base"
 version = "0.20.0"
-source = "git+https://github.com/PolynomialDivision/matrix-rust-sdk?branch=cleartext-mentions-0.20.0#f467efa7eca8e8e0a48b9eb8a2a870b7ad348aa0"
+source = "git+https://github.com/PolynomialDivision/matrix-rust-sdk?branch=cleartext-content-0.20.0#ecadc80a25ec412f4d0f10deb1c92e99d91bc6b8"
 dependencies = [
  "as_variant",
+ "assert_matches",
  "async-trait",
  "bitflags",
  "decancer",
@@ -2143,14 +2217,17 @@ dependencies = [
  "eyeball-im",
  "futures-util",
  "growable-bloom-filter",
+ "http",
  "matrix-sdk-common",
  "matrix-sdk-crypto",
  "matrix-sdk-store-encryption",
+ "matrix-sdk-test",
  "regex",
  "ruma",
  "serde",
  "serde_bytes",
  "serde_json",
+ "strass",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
@@ -2161,7 +2238,7 @@ dependencies = [
 [[package]]
 name = "matrix-sdk-common"
 version = "0.20.0"
-source = "git+https://github.com/PolynomialDivision/matrix-rust-sdk?branch=cleartext-mentions-0.20.0#f467efa7eca8e8e0a48b9eb8a2a870b7ad348aa0"
+source = "git+https://github.com/PolynomialDivision/matrix-rust-sdk?branch=cleartext-content-0.20.0#ecadc80a25ec412f4d0f10deb1c92e99d91bc6b8"
 dependencies = [
  "eyeball-im",
  "futures-core",
@@ -2184,7 +2261,7 @@ dependencies = [
 [[package]]
 name = "matrix-sdk-crypto"
 version = "0.20.0"
-source = "git+https://github.com/PolynomialDivision/matrix-rust-sdk?branch=cleartext-mentions-0.20.0#f467efa7eca8e8e0a48b9eb8a2a870b7ad348aa0"
+source = "git+https://github.com/PolynomialDivision/matrix-rust-sdk?branch=cleartext-content-0.20.0#ecadc80a25ec412f4d0f10deb1c92e99d91bc6b8"
 dependencies = [
  "aes",
  "as_variant",
@@ -2200,6 +2277,7 @@ dependencies = [
  "itertools",
  "js_option",
  "matrix-sdk-common",
+ "matrix-sdk-test",
  "pbkdf2",
  "rand 0.10.4",
  "rmp-serde",
@@ -2222,7 +2300,7 @@ dependencies = [
 [[package]]
 name = "matrix-sdk-indexeddb"
 version = "0.20.0"
-source = "git+https://github.com/PolynomialDivision/matrix-rust-sdk?branch=cleartext-mentions-0.20.0#f467efa7eca8e8e0a48b9eb8a2a870b7ad348aa0"
+source = "git+https://github.com/PolynomialDivision/matrix-rust-sdk?branch=cleartext-content-0.20.0#ecadc80a25ec412f4d0f10deb1c92e99d91bc6b8"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -2254,12 +2332,12 @@ dependencies = [
 [[package]]
 name = "matrix-sdk-sqlite"
 version = "0.20.0"
-source = "git+https://github.com/PolynomialDivision/matrix-rust-sdk?branch=cleartext-mentions-0.20.0#f467efa7eca8e8e0a48b9eb8a2a870b7ad348aa0"
+source = "git+https://github.com/PolynomialDivision/matrix-rust-sdk?branch=cleartext-content-0.20.0#ecadc80a25ec412f4d0f10deb1c92e99d91bc6b8"
 dependencies = [
  "as_variant",
  "async-trait",
  "base64 0.23.1",
- "deadpool",
+ "deadpool 0.13.1",
  "deadpool-sync",
  "itertools",
  "matrix-sdk-base",
@@ -2282,7 +2360,7 @@ dependencies = [
 [[package]]
 name = "matrix-sdk-store-encryption"
 version = "0.20.0"
-source = "git+https://github.com/PolynomialDivision/matrix-rust-sdk?branch=cleartext-mentions-0.20.0#f467efa7eca8e8e0a48b9eb8a2a870b7ad348aa0"
+source = "git+https://github.com/PolynomialDivision/matrix-rust-sdk?branch=cleartext-content-0.20.0#ecadc80a25ec412f4d0f10deb1c92e99d91bc6b8"
 dependencies = [
  "base64 0.23.1",
  "blake3",
@@ -2299,6 +2377,38 @@ dependencies = [
  "sha2 0.11.2",
  "thiserror 2.0.21",
  "zeroize",
+]
+
+[[package]]
+name = "matrix-sdk-test"
+version = "0.20.0"
+source = "git+https://github.com/PolynomialDivision/matrix-rust-sdk?branch=cleartext-content-0.20.0#ecadc80a25ec412f4d0f10deb1c92e99d91bc6b8"
+dependencies = [
+ "as_variant",
+ "ctor",
+ "getrandom 0.4.3",
+ "http",
+ "indexmap",
+ "matrix-sdk-common",
+ "matrix-sdk-test-macros",
+ "ruma",
+ "serde",
+ "serde_json",
+ "sha2 0.11.2",
+ "tokio",
+ "tracing-subscriber",
+ "vodozemac",
+ "wasm-bindgen-test",
+ "wiremock",
+]
+
+[[package]]
+name = "matrix-sdk-test-macros"
+version = "0.20.0"
+source = "git+https://github.com/PolynomialDivision/matrix-rust-sdk?branch=cleartext-content-0.20.0#ecadc80a25ec412f4d0f10deb1c92e99d91bc6b8"
+dependencies = [
+ "quote",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -2359,6 +2469,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cbf6f36070878c42c5233846cd3de24cf9016828fd47bc22957a687298bb21fc"
 
 [[package]]
+name = "minicov"
+version = "0.3.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4869b6a491569605d66d3952bcdf03df789e5b536e5f0cf7758a7f08a55ae24d"
+dependencies = [
+ "cc",
+ "walkdir",
+]
+
+[[package]]
 name = "minimal-lexical"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2388,13 +2508,15 @@ dependencies = [
 [[package]]
 name = "mxbot-common"
 version = "0.2.0"
-source = "git+https://github.com/PolynomialDivision/mxbot-common#c5156e3cc27d0d451b7da140cb744c172023e900"
+source = "git+https://github.com/PolynomialDivision/mxbot-common#4e1ede410ada6c2ef3ec86863cdb6ce8e2c02c3d"
 dependencies = [
  "anyhow",
  "futures-util",
  "matrix-sdk",
  "matrix-sdk-crypto",
+ "matrix-sdk-test",
  "mime",
+ "rusqlite",
  "serde",
  "serde_ignored",
  "serde_json",
@@ -2403,6 +2525,7 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+ "wiremock",
 ]
 
 [[package]]
@@ -2469,6 +2592,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "071dfc062690e90b734c0b2273ce72ad0ffa95f0c74596bc250dcfd960262841"
 dependencies = [
  "autocfg",
+ "libm",
 ]
 
 [[package]]
@@ -2515,6 +2639,12 @@ name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
+
+[[package]]
+name = "oorandom"
+version = "11.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d6790f58c7ff633d8771f42965289203411a5e5c68388703c06e14f24770b41e"
 
 [[package]]
 name = "openssl"
@@ -3742,6 +3872,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "strass"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "17d0028ffa58c967c3401d6f3eab15f85637772139c0fd8f0ce59dabdf69a75a"
+
+[[package]]
 name = "string_cache"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4443,6 +4579,44 @@ dependencies = [
 ]
 
 [[package]]
+name = "wasm-bindgen-test"
+version = "0.3.80"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5b4913c0ade07e01ab574b20d2741538f070efa12cb7a1a1e2d5df6ea41cf522"
+dependencies = [
+ "cast",
+ "js-sys",
+ "libm",
+ "minicov",
+ "nu-ansi-term",
+ "num-traits",
+ "oorandom",
+ "serde",
+ "serde_json",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "wasm-bindgen-test-macro",
+ "wasm-bindgen-test-shared",
+]
+
+[[package]]
+name = "wasm-bindgen-test-macro"
+version = "0.3.80"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "238071aa4c5b268e57d21018621a2e2403c29dd11c55dbdf790ed47fdb9241c0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
+name = "wasm-bindgen-test-shared"
+version = "0.2.130"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9ab365ce29ba0232367502b2894556ae77a9c214d33dbf453fdba7f586905918"
+
+[[package]]
 name = "wasm-streams"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4700,6 +4874,29 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 dependencies = [
  "memchr",
+]
+
+[[package]]
+name = "wiremock"
+version = "0.6.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "08db1edfb05d9b3c1542e521aea074442088292f00b5f28e435c714a98f85031"
+dependencies = [
+ "assert-json-diff",
+ "base64 0.22.1",
+ "deadpool 0.12.3",
+ "futures",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "log",
+ "once_cell",
+ "regex",
+ "serde",
+ "serde_json",
+ "tokio",
+ "url",
 ]
 
 [[package]]
