@@ -8,7 +8,7 @@ use mxbot_common::{
             events::room::message::{MessageType, OriginalSyncRoomMessageEvent, Relation},
             OwnedUserId,
         },
-        Room, RoomState,
+        Room,
     },
 };
 use tracing::{debug, info, warn};
@@ -19,16 +19,17 @@ use crate::smtp_send::{send_reply, SmtpReply};
 
 #[derive(Clone)]
 pub struct ReplyState {
-    pub bot_user_id: OwnedUserId,
     /// Empty = all room members may reply.
     pub allowed_repliers: HashSet<OwnedUserId>,
     pub smtp_config: SmtpConfig,
     pub smtp_password: String,
     pub db: Db,
+    /// The rooms whose messages may go out (the pipeline's room check).
     pub allowed_rooms: RoomAllowList,
 }
 
-/// Bridge a room message to email if it is an authorized reply.
+/// Bridge a room message to email if it is an authorized reply. The pipeline let it through:
+/// someone else's, in a joined room of `allowed_rooms` that is no admin's direct chat.
 pub async fn handle_possible_reply(
     state: ReplyState,
     room: Room,
@@ -43,31 +44,6 @@ pub async fn handle_possible_reply(
         room_id = %room.room_id(),
         "Matrix reply handler: event received"
     );
-
-    if ev.sender == state.bot_user_id {
-        debug!(event_id = %event_id, "Skip: own message");
-        return;
-    }
-
-    if room.state() != RoomState::Joined {
-        debug!(
-            event_id = %event_id,
-            room_id = %room.room_id(),
-            room_state = ?room.state(),
-            "Skip: room not in Joined state"
-        );
-        return;
-    }
-
-    if !state.allowed_rooms.allows(room.room_id()) {
-        warn!(
-            event_id = %event_id,
-            room_id = %room.room_id(),
-            sender = sender,
-            "Skip: room not in allowed_rooms"
-        );
-        return;
-    }
 
     let MessageType::Text(ref text) = ev.content.msgtype else {
         debug!(event_id = %event_id, sender = %sender, "Skip: not a text message");
@@ -565,7 +541,6 @@ mod tests {
         });
         let dir = tempfile::tempdir().unwrap();
         let state = ReplyState {
-            bot_user_id: "@bot:example.org".try_into().unwrap(),
             allowed_repliers: Default::default(),
             smtp_config: SmtpConfig {
                 host: "127.0.0.1".to_owned(),

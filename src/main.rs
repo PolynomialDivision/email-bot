@@ -2,13 +2,9 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use mxbot_common::{
-    admin::Dispatch,
+    dispatch::{Event, InboundBuilder, Rooms, Said},
     format::Message,
-    matrix_sdk::{
-        deserialized_responses::EncryptionInfo,
-        ruma::{events::room::message::OriginalSyncRoomMessageEvent, OwnedRoomId},
-        Room, RoomState,
-    },
+    matrix_sdk::ruma::OwnedRoomId,
     status,
     supervise::{supervise, supervise_ticking, Alive},
     Bot,
@@ -61,6 +57,7 @@ fn install_panic_hook() {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    mxbot_common::health::check_if_asked();
     // Env-filter subscriber: RUST_LOG controls verbosity.
     // Examples:
     //   RUST_LOG=info: default, recommended for production
@@ -163,7 +160,6 @@ async fn main() -> Result<()> {
                     );
                 }
                 reply_state = Some(matrix_reply::ReplyState {
-                    bot_user_id: bot.user_id.clone(),
                     allowed_repliers,
                     smtp_config,
                     smtp_password: smtp_password.clone(),
@@ -183,7 +179,7 @@ async fn main() -> Result<()> {
         info!("No [smtp] section in config, Matrix→Email reply bridging disabled");
     }
 
-    install_handlers(&bot, reply_state);
+    inbound(&bot, reply_state).start().await?;
 
     // Initial sync to populate room state before processing emails (also
     // processes invites received while offline).
@@ -870,29 +866,41 @@ async fn cleanup_loop(db: Db) {
     }
 }
 
-/// Room messages: admin console first; everything else outside admin direct chats may be a
-/// reply to bridge to email.
-fn install_handlers(bot: &Bot, reply_state: Option<matrix_reply::ReplyState>) {
-    bot.client.add_event_handler({
-        let bot = bot.clone();
-        move |ev: OriginalSyncRoomMessageEvent, room: Room, encryption: Option<EncryptionInfo>| {
-            let bot = bot.clone();
-            let reply_state = reply_state.clone();
+/// What the bot receives (the admin console runs in the pipeline): a message in a room of
+/// `allowed_rooms` that is no admin's direct chat may be a reply to bridge to email.
+fn inbound(bot: &Bot, reply_state: Option<matrix_reply::ReplyState>) -> InboundBuilder {
+    let builder = bot.inbound().console(false);
+    let Some(state) = reply_state else {
+        return builder;
+    };
+    let (admin, allowed) = (bot.admin.clone(), state.allowed_rooms.clone());
+    builder
+        .rooms(Rooms::check(move |event: Event| {
+            let (admin, allowed) = (admin.clone(), allowed.clone());
             async move {
-                if room.state() == RoomState::Joined
-                    && bot.admin.handle(&room, &ev, encryption.as_ref()).await == Dispatch::Handled
-                {
-                    return;
+                if admin.is_admin_dm(&event.room) {
+                    return false;
                 }
-                if bot.admin.is_admin_dm(&room) {
-                    return;
+                if !allowed.allows(event.room.room_id()) {
+                    warn!(
+                        event_id = %event.event_id,
+                        room_id = %event.room.room_id(),
+                        sender = %event.sender,
+                        "Skip: room not in allowed_rooms"
+                    );
+                    return false;
                 }
-                if let Some(state) = reply_state {
-                    matrix_reply::handle_possible_reply(state, room, ev).await;
+                true
+            }
+        }))
+        .on_message(move |event: Event, _: Said| {
+            let state = state.clone();
+            async move {
+                if let Some(ev) = event.message_event() {
+                    matrix_reply::handle_possible_reply(state, event.room, ev).await;
                 }
             }
-        }
-    });
+        })
 }
 
 #[cfg(test)]

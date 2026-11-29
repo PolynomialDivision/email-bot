@@ -8,7 +8,7 @@ use mxbot_common::{
         event_id, events::room::message::RoomMessageEventContentWithoutRelation,
         events::AnySyncTimelineEvent, serde::Raw, RoomId, UserId,
     },
-    testing::{self, events, sync_timeline, Homeserver},
+    testing::{self, deliver, events, Homeserver},
     Bot,
 };
 
@@ -24,6 +24,7 @@ const BOB: &str = "@bob:example.org";
 struct Bench {
     server: Homeserver,
     bot: Bot,
+    inbound: mxbot_common::dispatch::Inbound,
     db: Db,
     _dir: tempfile::TempDir,
 }
@@ -59,7 +60,6 @@ async fn email_bot() -> Bench {
     )
     .unwrap();
     let state = ReplyState {
-        bot_user_id: bot.user_id.clone(),
         allowed_repliers: HashSet::from([
             UserId::parse(ALICE).unwrap(),
             UserId::parse(ADMIN).unwrap(),
@@ -72,10 +72,11 @@ async fn email_bot() -> Bench {
             room(ADMIN_DM).to_owned(),
         ])),
     };
-    crate::install_handlers(&bot, Some(state));
+    let inbound = crate::inbound(&bot, Some(state)).start().await.unwrap();
     Bench {
         server,
         bot,
+        inbound,
         db,
         _dir: dir,
     }
@@ -84,13 +85,15 @@ async fn email_bot() -> Bench {
 impl Bench {
     /// `events` in `room`, one sync, handled.
     async fn deliver(&self, room_id: &str, events: Vec<Raw<AnySyncTimelineEvent>>) {
-        sync_timeline(
+        deliver(
             self.server.server(),
             &self.bot.client,
+            &self.inbound,
             room(room_id),
             events,
         )
         .await;
+        // the SMTP attempt runs in a task of its own
         self.server.settle().await;
     }
 
