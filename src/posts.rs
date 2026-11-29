@@ -18,7 +18,7 @@ use anyhow::{Context, Result};
 use mxbot_common::{
     format::Message,
     matrix_sdk::{
-        ruma::{OwnedEventId, OwnedRoomId},
+        ruma::{EventId, OwnedEventId, OwnedRoomId},
         Room,
     },
     outbox::{
@@ -307,6 +307,59 @@ impl Sender for EmailSender {
             Err(e) => Sent::Error(e),
         }
     }
+
+    /// An email's text is in the room as `event_id`: its thread (a later email answering it
+    /// goes there) and the route of a reply to it by mail, in one transaction. Also after a
+    /// restart cut this off.
+    async fn after_send(&self, room: &Room, row: &Row, event_id: &EventId) -> bool {
+        let Some(key) = row.meta["email"].as_str() else {
+            return true;
+        };
+        let (key, room, event) = (
+            key.to_owned(),
+            room.room_id().to_string(),
+            event_id.to_string(),
+        );
+        let saved = self
+            .db
+            .run(move |conn| {
+                let tx = conn.transaction()?;
+                let kept: Option<(String, Option<String>, String, String)> = tx
+                    .query_row(
+                        "SELECT message_id, thread_root, mailbox, subject FROM email_posts
+                         WHERE dedup_key = ?1",
+                        [&key],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    )
+                    .optional()?;
+                if let Some((message_id, thread_root, mailbox, subject)) = kept {
+                    // in a thread when its first email was found, else the first of its own
+                    let thread_root_id = match thread_root {
+                        Some(root) if thread_root_event(&tx, Some(&root), &room)?.is_some() => root,
+                        _ => message_id.clone(),
+                    };
+                    db::store_thread(&tx, &message_id, &event, &thread_root_id, &mailbox)?;
+                    db::store_route(
+                        &tx,
+                        &event,
+                        &message_id,
+                        Some(&thread_root_id),
+                        Some(&subject),
+                        "email",
+                    )?;
+                }
+                tx.commit()?;
+                Ok(())
+            })
+            .await;
+        match saved {
+            Ok(()) => true,
+            Err(e) => {
+                error!(error = %e, "Could not save the thread of a posted email");
+                false
+            }
+        }
+    }
 }
 
 /// What a delivery round did, for the status file.
@@ -318,52 +371,12 @@ pub struct Done {
     pub waiting: Option<String>,
 }
 
-/// After a delivery round: the thread and the route of each email text now in a room (and
-/// its acknowledgement, in one transaction), and the parsed emails of which all went out
+/// After a delivery round: what was given up, and the parsed emails of which all went out
 /// dropped.
 pub async fn after_round(db: &Db, outbox: &Outbox, round: outbox::Round) -> Result<Done> {
     let mut groups = BTreeSet::new();
-    for (row, event_id) in &round.sent {
+    for (row, _) in &round.sent {
         groups.extend(row.group.clone());
-        if !row.follow_up {
-            continue;
-        }
-        let (Some(key), room) = (row.meta["email"].as_str(), row.room.to_string()) else {
-            continue;
-        };
-        let (key, row_key, event) = (key.to_owned(), row.key.clone(), event_id.to_string());
-        db.run(move |conn| {
-            let tx = conn.transaction()?;
-            let kept: Option<(String, Option<String>, String, String)> = tx
-                .query_row(
-                    "SELECT message_id, thread_root, mailbox, subject FROM email_posts
-                     WHERE dedup_key = ?1",
-                    [&key],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                )
-                .optional()?;
-            if let Some((message_id, thread_root, mailbox, subject)) = kept {
-                // in a thread when its first email was found, else the first of its own
-                let thread_root_id = match thread_root {
-                    Some(root) if thread_root_event(&tx, Some(&root), &room)?.is_some() => root,
-                    _ => message_id.clone(),
-                };
-                db::store_thread(&tx, &message_id, &event, &thread_root_id, &mailbox)?;
-                db::store_route(
-                    &tx,
-                    &event,
-                    &message_id,
-                    Some(&thread_root_id),
-                    Some(&subject),
-                    "email",
-                )?;
-            }
-            store::ack(&tx, &row_key)?;
-            tx.commit()?;
-            Ok(())
-        })
-        .await
-        .context("saving the thread of a posted email")?;
     }
     let mut gave_up = Vec::new();
     for row in round.failed.iter().chain(&round.cancelled) {

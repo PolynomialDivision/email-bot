@@ -222,6 +222,18 @@ async fn retry(s: &Setup, db: &Db) {
     round(s, db).await;
 }
 
+/// The text of the email was sent and that recorded, then the bot stopped before its thread
+/// and route were saved.
+fn sent_before_its_thread_was_saved(db: &Db, event: &str) {
+    db.with(|c| {
+        Ok(c.execute(
+            "UPDATE mxbot_outbox SET state = 'sent', event_id = ?1, acked = 0 WHERE dedup_key LIKE '%:post'",
+            [event],
+        )?)
+    })
+    .unwrap();
+}
+
 /// Make everything waiting due now (its pause over).
 fn due_now(db: &Db) {
     db.with(|c| Ok(c.execute("UPDATE mxbot_outbox SET next_try_at = 0", [])?))
@@ -533,4 +545,32 @@ async fn the_retry_queue_is_taken_over_each_open_email_posted_once_with_its_old_
     );
     // what an older image runs when it starts still works on this database
     db.with(|c| crate::db::migrate_tables(c)).unwrap();
+}
+
+#[tokio::test]
+async fn a_post_whose_thread_a_stop_cut_off_gets_it_after_the_restart() {
+    let s = Setup::new().await;
+    let db = s.db();
+    let limits = LimitsConfig::default();
+    let parsed = email::parse(&first(), &limits).unwrap();
+    let rooms = vec![RoomId::parse(ROOM).unwrap()];
+    crate::posts::keep(&db, &parsed, &limits, rooms)
+        .await
+        .unwrap();
+    sent_before_its_thread_was_saved(&db, "$posted:example.org");
+    drop(db);
+
+    let db = s.db();
+    retry(&s, &db).await;
+    assert!(s.sends.seen().is_empty(), "not sent again");
+    let route = db
+        .get_route_by_matrix_event("$posted:example.org")
+        .await
+        .unwrap()
+        .expect("its route, for a reply by mail");
+    assert_eq!(route.email_message_id, "m1@example.org");
+    // and the reply goes into its thread
+    receive(&s, &db, &reply()).await;
+    let seen = s.sends.seen();
+    assert_eq!(seen[0].2["m.relates_to"]["event_id"], "$posted:example.org");
 }
