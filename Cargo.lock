@@ -2388,7 +2388,7 @@ dependencies = [
 [[package]]
 name = "mxbot-common"
 version = "0.2.0"
-source = "git+https://github.com/PolynomialDivision/mxbot-common#fe1a3e742b1b4b47dfbb4dac8db7647d5b2d49c4"
+source = "git+https://github.com/PolynomialDivision/mxbot-common#c5156e3cc27d0d451b7da140cb744c172023e900"
 dependencies = [
  "anyhow",
  "futures-util",
