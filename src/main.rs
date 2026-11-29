@@ -19,6 +19,8 @@ use tracing::{debug, error, info, warn};
 
 mod config;
 mod db;
+#[cfg(test)]
+mod delivery_tests;
 mod email;
 mod format;
 mod html_clean;

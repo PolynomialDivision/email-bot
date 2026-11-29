@@ -34,6 +34,8 @@ mxbot-common = { git = "https://github.com/PolynomialDivision/mxbot-common" }
 [dev-dependencies]
 tempfile = "3"
 toml = "1"
+# The mock homeserver (mxbot_common::testing) for the delivery tests.
+mxbot-common = { git = "https://github.com/PolynomialDivision/mxbot-common", features = ["testing"] }
 
 # A panic anywhere ends the bot and Docker restarts it, as a supervised task
 # that ends does (mxbot_common::supervise).

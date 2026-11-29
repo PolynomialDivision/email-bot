@@ -350,6 +350,14 @@ impl Db {
             .unwrap()
     }
 
+    /// Everything in the retry queue is due now (tests).
+    #[cfg(test)]
+    pub fn make_retries_due(&self) {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute("UPDATE retry_queue SET next_retry_at = 0", [])
+            .unwrap();
+    }
+
     /// Makes every write to the retry queue fail (tests).
     #[cfg(test)]
     pub fn break_retry_queue(&self) {
