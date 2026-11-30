@@ -640,3 +640,41 @@ async fn an_emails_parts_go_with_transaction_ids_from_the_email_the_part_and_the
     let txns: Vec<String> = s.sends.seen().into_iter().map(|(_, t, _)| t).collect();
     assert_eq!(txns, [txn("post"), txn("attachment-0")]);
 }
+
+/// An email the image before this one kept (its key made from its text, the time in UTC) and
+/// fetched again after the update (a restart before its UID was recorded): kept once, nothing
+/// posted again.
+#[tokio::test]
+async fn an_email_kept_before_the_update_is_kept_once_when_fetched_again() {
+    let s = Setup::new().await;
+    let db = s.db();
+    let limits = LimitsConfig::default();
+    let dated = raw(
+        4,
+        "Subject: Plenum\r\nMessage-ID: <m4@example.org>\r\nDate: Thu, 21 May 2026 14:30:00 +0000",
+        "Hi",
+    );
+    let parsed = email::parse(&dated, &limits).unwrap();
+    // the key as that image wrote it
+    let text = "📧 Plenum\n👤 Alice <alice@example.org>\n🕒 Thu 21 May 14:30\n\nHi";
+    let key = format!(
+        "email-{}",
+        crate::matrix_post::post_transaction_base(&parsed.message_id, text)
+    );
+    let payload = serde_json::to_string(&parsed).unwrap();
+    db.with(|c| {
+        Ok(c.execute(
+            "INSERT INTO email_posts (dedup_key, message_id, mailbox, subject, payload, created_at, queued_at)
+             VALUES (?1, ?2, 'INBOX', 'Plenum', ?3, 0, 0)",
+            rusqlite::params![key, parsed.message_id, payload],
+        )?)
+    })
+    .unwrap();
+    let rooms = vec![RoomId::parse(ROOM).unwrap()];
+    let new = crate::posts::keep(&db, &parsed, &limits, rooms)
+        .await
+        .unwrap();
+    assert!(!new, "kept once");
+    round(&s, &db).await;
+    assert!(s.sends.seen().is_empty(), "not posted again");
+}
