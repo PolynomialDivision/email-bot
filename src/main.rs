@@ -27,6 +27,8 @@ mod matrix_post;
 mod matrix_reply;
 mod posts;
 mod smtp_send;
+#[cfg(test)]
+mod stored_db_tests;
 
 use config::{parse_allowed_repliers, Config, Secrets};
 use db::Db;

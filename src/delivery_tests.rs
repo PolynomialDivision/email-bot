@@ -427,15 +427,16 @@ async fn a_post_a_stop_interrupted_goes_again_with_its_transaction_id_as_one_eve
 
 // ── The retry queue's emails, taken over ───────────────────────────────────
 
-/// A database as the image before the outbox left it (its tables are still made the same way,
-/// `db::migrate_tables`; no numbered migration yet), with emails in its retry queue: one due,
+/// A database as the image before the outbox left it (its tables as it made them; no numbered
+/// migration yet), with emails in its retry queue: one due,
 /// one tried three times and waiting, one given up after ten tries, one that does not parse;
 /// and an email posted before, with its thread.
 fn old_database(path: &std::path::Path, now: i64) -> Vec<(i64, crate::email::ParsedEmail)> {
     let conn = rusqlite::Connection::open(path).unwrap();
     conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")
         .unwrap();
-    crate::db::migrate_tables(&conn).unwrap();
+    conn.execute_batch(crate::stored_db_tests::TABLES_BEFORE_NUMBERED_MIGRATIONS)
+        .unwrap();
     let limits = LimitsConfig::default();
     let parse = |raw: &RawEmail| email::parse(raw, &limits).unwrap();
     let queued = vec![
