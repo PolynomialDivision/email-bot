@@ -360,9 +360,9 @@ async fn send_matrix_email(
         action
     );
 
-    // Step 2: attempt SMTP delivery, in a task of its own: the sync loop that called this
-    // handler goes on meanwhile (an SMTP server may take minutes to answer). The route is
-    // stored, so a send cut off by a stop is taken up by the retry worker.
+    // Step 2: attempt SMTP delivery, in a task of its own: the room's next events go on
+    // meanwhile (an SMTP server may take minutes to answer). The route is stored, so a send
+    // cut off by a stop is taken up by the retry worker.
     tokio::spawn(deliver(
         state.clone(),
         event_id.to_owned(),
