@@ -211,6 +211,7 @@ async fn round(s: &Setup, db: &Db) {
     let sender = crate::posts::EmailSender {
         db: db.clone(),
         limits,
+        zone: mxbot_common::clock::Zone::DEFAULT,
     };
     let done = outbox.deliver_with(&s.bot.client, &sender).await.unwrap();
     crate::posts::after_round(db, &outbox, done).await.unwrap();
@@ -503,8 +504,10 @@ async fn the_retry_queue_is_taken_over_each_open_email_posted_once_with_its_old_
 
     round(&s, &db).await;
     let limits = LimitsConfig::default();
+    // the text the retry queue made its transaction IDs from: the date in UTC
     let old_txn = |email: &crate::email::ParsedEmail, part: &str| {
-        let (plain, html) = crate::format::format_email(email, &limits);
+        let (plain, html) =
+            crate::format::format_email(email, &limits, mxbot_common::clock::Zone::UTC);
         let (plain, _) =
             crate::format::fit_to_event(plain, html, crate::format::MAX_EVENT_CONTENT_BYTES);
         let base = crate::matrix_post::post_transaction_base(&email.message_id, &plain);

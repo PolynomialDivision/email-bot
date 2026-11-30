@@ -228,6 +228,8 @@ async fn main() -> Result<()> {
     let imap_password = secrets.imap_password;
     let mailing_list_config = config.mailing_list;
     let limits_config = config.limits;
+    // An email's date as the house reads it: TZ, else Europe/Berlin (no key of its own).
+    let zone = mxbot_common::clock::Zone::or_env(None)?;
 
     // Background tasks run as long as the bot: if one ends, the process exits and the
     // container is restarted. A loop in rounds that misses its ticks for `within` makes the
@@ -276,6 +278,7 @@ async fn main() -> Result<()> {
                 db_outbox,
                 outbox_loop_outbox,
                 limits_outbox,
+                zone,
                 alive,
             )
         });
@@ -611,6 +614,7 @@ async fn outbox_loop(
     db: Db,
     outbox: posts::Outbox,
     limits: config::LimitsConfig,
+    zone: mxbot_common::clock::Zone,
     alive: Alive,
 ) {
     info!("Outbox: started");
@@ -618,6 +622,7 @@ async fn outbox_loop(
     let sender = posts::EmailSender {
         db: db.clone(),
         limits: limits.clone(),
+        zone,
     };
     loop {
         alive.tick();

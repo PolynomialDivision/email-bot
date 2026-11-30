@@ -23,6 +23,7 @@ use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use mxbot_common::{
+    clock::Zone,
     format::Message,
     ledger,
     matrix_sdk::{
@@ -68,10 +69,16 @@ pub fn policy() -> Policy {
     }
 }
 
-/// The text of `email` in a room, after the limits.
-fn text_of(email: &ParsedEmail, limits: &LimitsConfig) -> (String, String) {
-    let (plain, html) = format_email(email, limits);
+/// The text of `email` in a room, after the limits, its date in `zone`.
+fn text_of(email: &ParsedEmail, limits: &LimitsConfig, zone: Zone) -> (String, String) {
+    let (plain, html) = format_email(email, limits, zone);
     fit_to_event(plain, html, MAX_EVENT_CONTENT_BYTES)
+}
+
+/// The text an email's key and the retry queue's transaction IDs are made from: its date in
+/// UTC, as the versions before showed it, so an email kept then is known again.
+fn key_text(email: &ParsedEmail, limits: &LimitsConfig) -> String {
+    text_of(email, limits, Zone::UTC).0
 }
 
 /// Keep `email` to post, with its rows for `rooms` (none: later, [`fan_out`]), in one
@@ -83,8 +90,10 @@ pub async fn keep(
     limits: &LimitsConfig,
     rooms: Vec<OwnedRoomId>,
 ) -> Result<bool> {
-    let (plain, _) = text_of(email, limits);
-    let key = format!("email-{}", post_transaction_base(&email.message_id, &plain));
+    let key = format!(
+        "email-{}",
+        post_transaction_base(&email.message_id, &key_text(email, limits))
+    );
     let payload = serde_json::to_string(email).context("the email as JSON")?;
     let (email, limits) = (email.clone(), limits.clone());
     db.run(move |conn| {
@@ -127,7 +136,7 @@ fn queue_rows(
     rooms: &[OwnedRoomId],
     legacy: bool,
 ) -> Result<()> {
-    let base = legacy.then(|| post_transaction_base(&email.message_id, &text_of(email, limits).0));
+    let base = legacy.then(|| post_transaction_base(&email.message_id, &key_text(email, limits)));
     let max_bytes = limits.effective_max_attachment_bytes();
     for room in rooms {
         let with_txn = |row: Outgoing, part: &str| match &base {
@@ -264,6 +273,8 @@ fn thread_root_event(
 pub struct EmailSender {
     pub db: Db,
     pub limits: LimitsConfig,
+    /// The zone an email's date is shown in.
+    pub zone: Zone,
 }
 
 impl Sender for EmailSender {
@@ -301,7 +312,7 @@ impl Sender for EmailSender {
         };
         let message = match part {
             "post" => {
-                let (plain, html) = text_of(&email, &self.limits);
+                let (plain, html) = text_of(&email, &self.limits, self.zone);
                 post_message(plain, html, root)
             }
             "attachment" => {

@@ -216,7 +216,11 @@ mod tests {
             bridge_origin: None,
             matrix_event_id: None,
         };
-        let (plain, html) = format_email(&email, &LimitsConfig::default());
+        let (plain, html) = format_email(
+            &email,
+            &LimitsConfig::default(),
+            mxbot_common::clock::Zone::DEFAULT,
+        );
         let sent = post_message(plain, html, None).to_json(None);
         let body = sent["body"].as_str().unwrap();
         assert_eq!(body.matches(nasty).count(), 3, "{body}");

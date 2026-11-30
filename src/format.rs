@@ -1,18 +1,19 @@
 use chrono::{DateTime, Utc};
-use mxbot_common::format::html_escape;
+use mxbot_common::{clock::Zone, format::html_escape};
 
 use crate::config::LimitsConfig;
 use crate::email::{get_plain_body, ParsedEmail};
 use crate::html_clean::sanitize_html;
 
-/// Format a ParsedEmail into a (plain_text, html) pair for posting to Matrix.
-pub fn format_email(email: &ParsedEmail, limits: &LimitsConfig) -> (String, String) {
+/// Format a ParsedEmail into a (plain_text, html) pair for posting to Matrix, its date in
+/// `zone`.
+pub fn format_email(email: &ParsedEmail, limits: &LimitsConfig, zone: Zone) -> (String, String) {
     let max_quote = limits.effective_max_quote_lines();
     let is_reply = email.thread_root.is_some();
 
     let subject = clean_subject(&email.subject);
     let sender = format_sender(email.from_name.as_deref(), &email.from_email);
-    let date_str = format_date(email.date.as_ref());
+    let date_str = format_date(email.date.as_ref(), zone);
 
     let body_raw = get_plain_body(email);
     let body_collapsed = collapse_quotes(&body_raw, max_quote);
@@ -142,10 +143,13 @@ pub fn format_sender(name: Option<&str>, email: &str) -> String {
     }
 }
 
-/// Format a UTC DateTime as "Thu 21 May 14:30" or "(unknown date)" if None.
-pub fn format_date(date: Option<&DateTime<Utc>>) -> String {
+/// Format a DateTime as "Thu 21 May 14:30" in `zone`, or "(unknown date)" if None.
+pub fn format_date(date: Option<&DateTime<Utc>>, zone: Zone) -> String {
     match date {
-        Some(d) => d.format("%a %d %b %H:%M").to_string(),
+        Some(d) => d
+            .with_timezone(&zone.tz())
+            .format("%a %d %b %H:%M")
+            .to_string(),
         None => "(unknown date)".to_owned(),
     }
 }
@@ -383,16 +387,44 @@ mod tests {
 
     #[test]
     fn test_format_date_none() {
-        assert_eq!(format_date(None), "(unknown date)");
+        assert_eq!(format_date(None, Zone::DEFAULT), "(unknown date)");
     }
 
     #[test]
     fn test_format_date_some() {
         use chrono::TimeZone;
         let dt = Utc.with_ymd_and_hms(2026, 5, 21, 14, 30, 0).unwrap();
-        let out = format_date(Some(&dt));
+        let out = format_date(Some(&dt), Zone::UTC);
         assert!(out.contains("21"));
         assert!(out.contains("14:30"));
+    }
+
+    /// An email's time as the house reads it: in the bot's zone (Berlin, summer time here),
+    /// not in UTC.
+    #[test]
+    fn the_date_of_an_email_is_shown_in_the_bots_zone() {
+        use chrono::TimeZone;
+        let email = ParsedEmail {
+            uid: 1,
+            mailbox: "INBOX".to_owned(),
+            message_id: "id".to_owned(),
+            in_reply_to: None,
+            references: vec![],
+            subject: "Plenum".to_owned(),
+            from_name: None,
+            from_email: "a@example.org".to_owned(),
+            date: Some(Utc.with_ymd_and_hms(2026, 5, 21, 14, 30, 0).unwrap()),
+            list_id: None,
+            body_plain: Some("Hi".to_owned()),
+            body_html: None,
+            attachments: vec![],
+            thread_root: None,
+            bridge_origin: None,
+            matrix_event_id: None,
+        };
+        let (plain, html) = format_email(&email, &LimitsConfig::default(), Zone::DEFAULT);
+        assert_eq!(plain.lines().nth(2), Some("🕒 Thu 21 May 16:30"), "{plain}");
+        assert!(html.contains("🕒 <em>Thu 21 May 16:30</em>"), "{html}");
     }
 
     #[test]
