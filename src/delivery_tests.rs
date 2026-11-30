@@ -518,7 +518,8 @@ async fn the_retry_queue_is_taken_over_each_open_email_posted_once_with_its_old_
     let waiting: (i64, i64) = db
         .with(|c| {
             Ok(c.query_row(
-                "SELECT attempts, next_try_at FROM mxbot_outbox WHERE dedup_key LIKE 'retry-2:%:post'",
+                "SELECT attempts, next_try_at FROM mxbot_outbox
+                 WHERE grp = 'retry-2' AND json_extract(meta, '$.part') = 'post'",
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?)
@@ -620,4 +621,22 @@ async fn a_reply_to_an_email_from_before_the_update_is_in_its_thread_and_nothing
             "in {room}"
         );
     }
+}
+
+#[tokio::test]
+async fn an_emails_parts_go_with_transaction_ids_from_the_email_the_part_and_the_room() {
+    let s = Setup::new().await;
+    let db = s.db();
+    receive(&s, &db, &with_attachment()).await;
+    let email: String = db
+        .with(|c| Ok(c.query_row("SELECT dedup_key FROM email_posts", [], |r| r.get(0))?))
+        .unwrap();
+    let room = RoomId::parse(ROOM).unwrap();
+    let txn = |part: &str| {
+        mxbot_common::ledger::send_key(crate::posts::LEDGER, &email, part)
+            .txn_in(&room)
+            .to_string()
+    };
+    let txns: Vec<String> = s.sends.seen().into_iter().map(|(_, t, _)| t).collect();
+    assert_eq!(txns, [txn("post"), txn("attachment-0")]);
 }

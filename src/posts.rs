@@ -11,12 +11,20 @@
 //! An email kept while the bot is in no room gets its rows once it is in one ([`fan_out`]), as
 //! do the emails taken over from the old retry queue (migration 2), with that queue's tries
 //! and transaction IDs.
+//!
+//! Where an email went is the ledger's (`mxbot_common::ledger`, [`LEDGER`]): the email (its
+//! `dedup_key`) is the source, its rows are keyed `{email}:{part}:{room}` in its group with a
+//! transaction ID from them, and the sent rows say where each part is
+//! ([`mxbot_common::ledger::sqlite::sent_in`], also the rows keyed `{email}:{room}:{part}` before
+//! the ledger). The thread mapping (`thread_map`) is kept for the emails posted before the outbox
+//! kept them, and for threads started from Matrix.
 
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use mxbot_common::{
     format::Message,
+    ledger,
     matrix_sdk::{
         ruma::{EventId, OwnedEventId, OwnedRoomId},
         Room,
@@ -41,6 +49,9 @@ use crate::{
 };
 
 pub type Outbox = outbox::Outbox<SqliteStore>;
+
+/// The ledger's name: in the transaction IDs of the emails' rows.
+pub const LEDGER: &str = "email";
 
 /// The outbox of the emails and the delivery notices (queue `email posts` in the status file):
 /// ten tries, as the retry queue had, the pause from a minute up to an hour.
@@ -123,8 +134,7 @@ fn queue_rows(
             Some(base) => row.send_key(&SendKey::stored(transaction_id(base, room.as_str(), part))),
             None => row,
         };
-        let post = Outgoing::later(format!("{key}:{room}:post"), room)
-            .group(key)
+        let post = ledger::later(LEDGER, key, "post", room)
             .follow_up()
             .meta(json!({ "email": key, "part": "post" }));
         store::enqueue(conn, &with_txn(post, "post"))?;
@@ -140,8 +150,7 @@ fn queue_rows(
                 continue;
             }
             let part = format!("attachment-{index}");
-            let row = Outgoing::later(format!("{key}:{room}:{part}"), room)
-                .group(key)
+            let row = ledger::later(LEDGER, key, &part, room)
                 .meta(json!({ "email": key, "part": "attachment", "index": index }));
             store::enqueue(conn, &with_txn(row, &part))?;
         }
@@ -203,8 +212,9 @@ pub async fn fan_out(db: &Db, limits: &LimitsConfig, rooms: Vec<OwnedRoomId>) ->
     .await
 }
 
-/// The event of `thread_root`'s email in `room`: posted through the outbox (also in this
-/// round), else as the thread mapping has it (posted before the outbox, or by another room).
+/// The event of `thread_root`'s email in `room`: where the ledger says its text went (posted
+/// through the outbox, also in this round; the newest email of that Message-ID first), else as
+/// the thread mapping has it (posted before the outbox, or by another room).
 fn thread_root_event(
     conn: &Connection,
     thread_root: Option<&str>,
@@ -213,16 +223,24 @@ fn thread_root_event(
     let Some(root) = thread_root else {
         return Ok(None);
     };
-    let posted: Option<String> = conn
-        .query_row(
-            "SELECT o.event_id FROM email_posts e
-             JOIN mxbot_outbox o ON o.dedup_key = e.dedup_key || ':' || ?2 || ':post'
-             WHERE e.message_id = ?1 AND o.state = 'sent' AND o.event_id IS NOT NULL
-             ORDER BY o.done_at DESC LIMIT 1",
-            params![root, room],
-            |r| r.get(0),
-        )
-        .optional()?;
+    let emails: Vec<String> = conn
+        .prepare(
+            "SELECT dedup_key FROM email_posts WHERE message_id = ?1
+             ORDER BY created_at DESC, rowid DESC",
+        )?
+        .query_map([root], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut posted = None;
+    for email in emails {
+        posted = ledger::sqlite::sent_in(conn, &email)?
+            .into_iter()
+            .rev()
+            .find(|entry| entry.part == "post" && entry.room.as_str() == room)
+            .map(|entry| entry.event.to_string());
+        if posted.is_some() {
+            break;
+        }
+    }
     let event = match posted {
         Some(event) => Some(event),
         None => conn
