@@ -496,7 +496,7 @@ async fn the_retry_queue_is_taken_over_each_open_email_posted_once_with_its_old_
     // a second start: nothing again
     let db = s.db();
     assert_eq!(count(&db, "SELECT COUNT(*) FROM email_posts"), 2);
-    assert_eq!(count(&db, "SELECT COUNT(*) FROM schema_migrations"), 2);
+    assert_eq!(count(&db, "SELECT COUNT(*) FROM schema_migrations"), 3);
     assert_eq!(
         count(&db, "SELECT COUNT(*) FROM retry_queue"),
         4,
@@ -549,8 +549,8 @@ async fn the_retry_queue_is_taken_over_each_open_email_posted_once_with_its_old_
             .all(|(_, _, body)| !body.to_string().contains("Dropped.")),
         "the one given up after ten tries stays given up"
     );
-    // what an older image runs when it starts still works on this database
-    db.with(|c| crate::db::migrate_tables(c)).unwrap();
+    // the image before opens this database
+    crate::stored_db_tests::opened_by_the_image_before(&path).unwrap();
 }
 
 #[tokio::test]

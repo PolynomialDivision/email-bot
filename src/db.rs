@@ -25,9 +25,11 @@ pub struct ConfirmationMatch {
 /// it: well above one SMTP exchange (lettre gives each command a minute).
 pub const INLINE_SEND_GRACE_SECS: i64 = 600;
 
-/// Numbered migrations (`mxbot_common::sqlite`), applied after the tables below that every
-/// database has: never edit one that has shipped, add the next.
-const MIGRATIONS: &[(i64, &str)] = &[
+/// Numbered migrations (`mxbot_common::sqlite`): never edit one that has shipped, add the next.
+/// 0 is the tables every database has had since before numbered migrations ([`TABLES`]): it is
+/// numbered 0 so that an image that knows only 1 and 2 still opens a database this one opened.
+pub(crate) const MIGRATIONS: &[(i64, &str)] = &[
+    (0, TABLES),
     (1, outbox::SCHEMA),
     (2, include_str!("../migrations/002_email_posts.sql")),
 ];
@@ -43,11 +45,14 @@ pub struct Db {
 }
 
 impl Db {
+    /// Open (or create) the database at `path` and apply the migrations not applied yet. A
+    /// database from a newer image is refused.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let mut conn = Connection::open(path).context("Failed to open SQLite database")?;
-        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
-        migrate_tables(&conn)?;
-        mxbot_common::sqlite::migrate(&mut conn, MIGRATIONS)?;
+        let conn = mxbot_common::sqlite::open_connection(
+            path.as_ref(),
+            MIGRATIONS,
+            mxbot_common::sqlite::Options::default(),
+        )?;
         Ok(Self {
             inner: mxbot_common::sqlite::Db::from_connection(conn),
         })
@@ -73,11 +78,13 @@ impl Db {
     }
 }
 
-/// The tables every database has had since before numbered migrations (an older image keeps
-/// creating them like this, and reads nothing else).
-pub(crate) fn migrate_tables(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "
+/// Migration 0: the tables every database has had since before numbered migrations, written as
+/// the images before made them (SQLite keeps that text): on a database of those images it
+/// changes nothing, on an empty one it makes the same tables. Those images also added the
+/// columns of `message_routes` after `smtp_payload` to databases from before July 2026, at
+/// every start; a database none of them brought up to date is refused (the `SELECT` fails, and
+/// the migration leaves the database as it was).
+const TABLES: &str = "
             CREATE TABLE IF NOT EXISTS seen_emails (
                 uid INTEGER NOT NULL,
                 mailbox TEXT NOT NULL,
@@ -132,26 +139,10 @@ pub(crate) fn migrate_tables(conn: &Connection) -> Result<()> {
             );
             CREATE INDEX IF NOT EXISTS idx_routes_email_id
                 ON message_routes(email_message_id);
-            ",
-    )?;
-    // Add new columns to existing databases that were created before these were introduced.
-    // SQLite has no ADD COLUMN IF NOT EXISTS, so we silently swallow "duplicate column" errors.
-    for ddl in &[
-        "ALTER TABLE message_routes ADD COLUMN smtp_status TEXT",
-        "ALTER TABLE message_routes ADD COLUMN smtp_attempts INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE message_routes ADD COLUMN smtp_next_retry_at INTEGER",
-        "ALTER TABLE message_routes ADD COLUMN smtp_payload TEXT",
-        "ALTER TABLE message_routes ADD COLUMN room_id TEXT",
-        "ALTER TABLE message_routes ADD COLUMN smtp_accepted_at INTEGER",
-        "ALTER TABLE message_routes ADD COLUMN list_confirmed_at INTEGER",
-        "ALTER TABLE message_routes ADD COLUMN delivery_unconfirmed_at INTEGER",
-        "ALTER TABLE message_routes ADD COLUMN delivery_notice_claimed_at INTEGER",
-        "ALTER TABLE message_routes ADD COLUMN delivery_notice_sent_at INTEGER",
-    ] {
-        let _ = conn.execute(ddl, []);
-    }
-    Ok(())
-}
+            SELECT room_id, smtp_accepted_at, list_confirmed_at, delivery_unconfirmed_at,
+                   delivery_notice_claimed_at, delivery_notice_sent_at
+                FROM message_routes LIMIT 0;
+            ";
 
 impl Db {
     pub async fn uid_seen(&self, mailbox: &str, uid: u32) -> Result<bool> {

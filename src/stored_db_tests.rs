@@ -304,3 +304,139 @@ async fn a_database_the_image_before_created_is_read_and_carried_on() {
 async fn a_database_from_may_is_read_and_carried_on() {
     the_bot_takes_over(Created::InMay).await;
 }
+
+/// How the image before opened its database (`Db::open` before migration 0): its pragmas, its
+/// tables (`CREATE TABLE IF NOT EXISTS`, then the columns of `message_routes` added where they
+/// are missing, errors ignored), then migrations 1 and 2, refusing a database a newer image
+/// migrated further.
+pub(crate) fn opened_by_the_image_before(path: &Path) -> anyhow::Result<()> {
+    let mut conn = Connection::open(path)?;
+    conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
+    conn.execute_batch(TABLES_BEFORE_NUMBERED_MIGRATIONS)?;
+    for ddl in &[
+        "ALTER TABLE message_routes ADD COLUMN smtp_status TEXT",
+        "ALTER TABLE message_routes ADD COLUMN smtp_attempts INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE message_routes ADD COLUMN smtp_next_retry_at INTEGER",
+        "ALTER TABLE message_routes ADD COLUMN smtp_payload TEXT",
+        "ALTER TABLE message_routes ADD COLUMN room_id TEXT",
+        "ALTER TABLE message_routes ADD COLUMN smtp_accepted_at INTEGER",
+        "ALTER TABLE message_routes ADD COLUMN list_confirmed_at INTEGER",
+        "ALTER TABLE message_routes ADD COLUMN delivery_unconfirmed_at INTEGER",
+        "ALTER TABLE message_routes ADD COLUMN delivery_notice_claimed_at INTEGER",
+        "ALTER TABLE message_routes ADD COLUMN delivery_notice_sent_at INTEGER",
+    ] {
+        let _ = conn.execute(ddl, []);
+    }
+    mxbot_common::sqlite::migrate(&mut conn, &migrations_of_the_image_before())?;
+    Ok(())
+}
+
+/// The tables, indexes and their SQL as SQLite keeps them, without the migrations' own table.
+fn schema(path: &Path) -> Vec<(String, String, Option<String>)> {
+    let conn = Connection::open(path).unwrap();
+    let mut stmt = conn
+        .prepare(
+            "SELECT type, name, sql FROM sqlite_master
+             WHERE tbl_name != 'schema_migrations' ORDER BY type, name",
+        )
+        .unwrap();
+    let rows = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap();
+    rows.collect::<rusqlite::Result<_>>().unwrap()
+}
+
+fn applied_migrations(path: &Path) -> Vec<i64> {
+    let conn = Connection::open(path).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT version FROM schema_migrations ORDER BY version")
+        .unwrap();
+    let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+    rows.collect::<rusqlite::Result<_>>().unwrap()
+}
+
+#[test]
+fn migration_0_keeps_a_database_of_the_image_before_and_makes_the_same_on_an_empty_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = chrono::Utc::now().timestamp();
+    for created in [Created::ByTheImageBefore, Created::InMay] {
+        let path = dir.path().join(format!("{created:?}.sqlite3"));
+        left_by_the_image_before(&path, created, now);
+        let before = schema(&path);
+        drop(Db::open(&path).unwrap());
+        assert_eq!(schema(&path), before, "{created:?}");
+        assert_eq!(applied_migrations(&path), [0, 1, 2], "{created:?}");
+    }
+    let empty = dir.path().join("empty.sqlite3");
+    drop(Db::open(&empty).unwrap());
+    assert_eq!(
+        schema(&empty),
+        schema(&dir.path().join("ByTheImageBefore.sqlite3"))
+    );
+    assert_eq!(applied_migrations(&empty), [0, 1, 2]);
+}
+
+#[tokio::test]
+async fn the_image_before_opens_a_database_this_one_opened_and_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = chrono::Utc::now().timestamp();
+    for created in [None, Some(Created::ByTheImageBefore), Some(Created::InMay)] {
+        let path = dir.path().join(format!("{created:?}.sqlite3"));
+        if let Some(created) = created {
+            left_by_the_image_before(&path, created, now);
+        }
+        let db = Db::open(&path).unwrap();
+        db.mark_uid_seen("INBOX", 9, Some("m9@example.org"))
+            .await
+            .unwrap();
+        drop(db);
+        let after = schema(&path);
+
+        // rolled back: the image before opens it (it does not refuse it), and the update again
+        // after that
+        opened_by_the_image_before(&path).unwrap();
+        assert_eq!(schema(&path), after, "{created:?}");
+        let db = Db::open(&path).unwrap();
+        assert!(db.uid_seen("INBOX", 9).await.unwrap(), "{created:?}");
+        assert_eq!(applied_migrations(&path), [0, 1, 2]);
+    }
+}
+
+#[test]
+fn a_database_no_image_brought_up_to_date_is_refused_as_it_was_until_the_image_before_did() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("may.sqlite3");
+    // as the image of May created it, never opened since
+    let start = TABLES_BEFORE_NUMBERED_MIGRATIONS
+        .find("CREATE TABLE IF NOT EXISTS message_routes")
+        .unwrap();
+    let end = TABLES_BEFORE_NUMBERED_MIGRATIONS
+        .find("CREATE INDEX IF NOT EXISTS idx_routes_email_id")
+        .unwrap();
+    let may = MESSAGE_ROUTES_OF_MAY
+        .split_once("\n            , room_id")
+        .unwrap()
+        .0;
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(&format!(
+            "{}{may}\n            );\n            {}",
+            &TABLES_BEFORE_NUMBERED_MIGRATIONS[..start],
+            &TABLES_BEFORE_NUMBERED_MIGRATIONS[end..]
+        ))
+        .unwrap();
+    let before = schema(&path);
+    let error = format!("{:#}", Db::open(&path).err().unwrap());
+    assert!(error.starts_with("Applying migration 0"), "{error}");
+    assert_eq!(schema(&path), before);
+    assert!(applied_migrations(&path).is_empty());
+
+    // the image before brings it up to date (as it left databases from May), then this one
+    // opens it
+    opened_by_the_image_before(&path).unwrap();
+    let brought_up = dir.path().join("brought-up.sqlite3");
+    left_by_the_image_before(&brought_up, Created::InMay, 0);
+    assert_eq!(schema(&path), schema(&brought_up));
+    Db::open(&path).unwrap();
+    assert_eq!(applied_migrations(&path), [0, 1, 2]);
+}
