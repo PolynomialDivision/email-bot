@@ -5,6 +5,7 @@ use mxbot_common::{
     dispatch::{Event, InboundBuilder, Rooms, Said},
     format::Message,
     matrix_sdk::ruma::OwnedRoomId,
+    schedule::{Every, Outcome},
     status,
     supervise::{supervise, supervise_ticking, Alive},
     Bot,
@@ -815,60 +816,76 @@ async fn delivery_confirmation_loop(
     timeout_secs: u64,
     alive: Alive,
 ) {
-    // An idle round every minute.
-    alive.expect_every(Duration::from_secs(60));
-    let minutes = timeout_secs.div_ceil(60);
-    loop {
-        alive.tick();
-        match db
-            .queue_unconfirmed_notices(timeout_secs as i64, move |event| {
-                delivery_notice(event, minutes)
-            })
-            .await
-        {
-            Ok((queued, broken)) => {
-                for event in &broken {
-                    error!(
-                        matrix_event_id = %event,
-                        "Invalid room ID for delivery notice: parking notice"
-                    );
-                }
-                if queued > 0 {
-                    info!(
-                        queued,
-                        timeout_secs = timeout_secs,
-                        "Mailing-list delivery remains unconfirmed: notice queued; no resend scheduled"
-                    );
-                    outbox.wake();
-                }
-                match (queued, broken.is_empty()) {
-                    (_, false) => alive.gave_up("a delivery notice with an invalid room ID parked"),
-                    (0, true) => alive.idle(),
-                    _ => alive.ok(),
-                }
+    // An idle round every minute; a failed one waits for the next, as a good one does.
+    let report = alive.clone();
+    Every::new("delivery confirmation", Duration::from_secs(60))
+        .run(Some(alive), move || {
+            let (db, outbox, alive) = (db.clone(), outbox.clone(), report.clone());
+            async move {
+                confirm_deliveries(&db, &outbox, timeout_secs, &alive).await;
+                Outcome::Done
             }
-            Err(e) => {
-                error!(error = %e, "Delivery confirmation monitor failed to queue notices");
-                alive.failed(format!("queuing delivery notices: {e:#}"));
+        })
+        .await
+}
+
+/// One round of [`delivery_confirmation_loop`].
+async fn confirm_deliveries(db: &Db, outbox: &posts::Outbox, timeout_secs: u64, alive: &Alive) {
+    let minutes = timeout_secs.div_ceil(60);
+    match db
+        .queue_unconfirmed_notices(timeout_secs as i64, move |event| {
+            delivery_notice(event, minutes)
+        })
+        .await
+    {
+        Ok((queued, broken)) => {
+            for event in &broken {
+                error!(
+                    matrix_event_id = %event,
+                    "Invalid room ID for delivery notice: parking notice"
+                );
+            }
+            if queued > 0 {
+                info!(
+                    queued,
+                    timeout_secs = timeout_secs,
+                    "Mailing-list delivery remains unconfirmed: notice queued; no resend scheduled"
+                );
+                outbox.wake();
+            }
+            match (queued, broken.is_empty()) {
+                (_, false) => alive.gave_up("a delivery notice with an invalid room ID parked"),
+                (0, true) => alive.idle(),
+                _ => alive.ok(),
             }
         }
-        sleep(Duration::from_secs(60)).await;
+        Err(e) => {
+            error!(error = %e, "Delivery confirmation monitor failed to queue notices");
+            alive.failed(format!("queuing delivery notices: {e:#}"));
+        }
     }
 }
 
+/// Once a day, the first at the start: thread mappings older than 90 days go.
 async fn cleanup_loop(db: Db) {
     info!("Cleanup loop: started (interval: 24h)");
-    let mut interval = tokio::time::interval(Duration::from_secs(24 * 60 * 60));
-    loop {
-        interval.tick().await;
-        debug!("Cleanup loop: removing thread mappings older than 90 days");
-        let cutoff_secs = 90 * 24 * 60 * 60;
-        match db.cleanup_old_threads(cutoff_secs).await {
-            Ok(n) if n > 0 => info!(deleted = n, "Cleanup loop: removed old thread mappings"),
-            Ok(_) => debug!("Cleanup loop: no old thread mappings to remove"),
-            Err(e) => error!(error = %e, "Cleanup loop: thread cleanup failed"),
-        }
-    }
+    Every::new("cleanup", Duration::from_secs(24 * 60 * 60))
+        .run(None, move || {
+            let db = db.clone();
+            async move {
+                debug!("Cleanup loop: removing thread mappings older than 90 days");
+                let cutoff_secs = 90 * 24 * 60 * 60;
+                match db.cleanup_old_threads(cutoff_secs).await {
+                    Ok(n) if n > 0 => {
+                        info!(deleted = n, "Cleanup loop: removed old thread mappings")
+                    }
+                    Ok(_) => debug!("Cleanup loop: no old thread mappings to remove"),
+                    Err(e) => error!(error = %e, "Cleanup loop: thread cleanup failed"),
+                }
+                Outcome::Done
+            }
+        })
+        .await
 }
 
 /// What the bot receives (the admin console runs in the pipeline): a message in a room of
