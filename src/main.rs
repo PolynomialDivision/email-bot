@@ -984,4 +984,68 @@ mod tests {
             serde_json::json!({"msgtype": "m.text", "body": "⚠️ Email delivery unconfirmed\n\n📤 The mail server accepted the message for event $ev:example.org.\n📭 But no copy came back from the mailing list within 30 minutes.\n🔁 I did not resend it.", "m.mentions": {}})
         );
     }
+
+    /// A thread mapping older than 90 days for each message ID of `ids`.
+    fn old_threads(db: &Db, ids: &[&str]) {
+        let long_ago = chrono::Utc::now().timestamp() - 91 * 24 * 60 * 60;
+        for id in ids {
+            db.with(|c| {
+                Ok(c.execute(
+                    "INSERT INTO thread_map (message_id, matrix_event_id, thread_root_id, mailbox, created_at) VALUES (?1, '$e', '$r', 'INBOX', ?2)",
+                    rusqlite::params![id, long_ago],
+                )?)
+            })
+            .unwrap();
+        }
+    }
+
+    fn threads(db: &Db) -> i64 {
+        db.with(|c| Ok(c.query_row("SELECT COUNT(*) FROM thread_map", [], |r| r.get(0))?))
+            .unwrap()
+    }
+
+    /// The cleanup runs once at the start, then a day later (not before).
+    #[tokio::test]
+    async fn the_cleanup_runs_at_the_start_and_then_once_a_day() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(dir.path().join("email-bot.sqlite3")).unwrap();
+        old_threads(&db, &["<a@example.com>"]);
+        let task = tokio::spawn(cleanup_loop(db.clone()));
+        for _ in 0..100 {
+            if threads(&db) == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(threads(&db), 0, "at the start");
+        old_threads(&db, &["<b@example.com>"]);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        task.abort();
+        assert_eq!(threads(&db), 1, "not again before a day");
+    }
+
+    /// The delivery confirmation looks once at the start, reports it, expects a round a
+    /// minute, and does not look again before then.
+    #[tokio::test]
+    async fn the_delivery_confirmation_looks_at_the_start_and_then_every_minute() {
+        use mxbot_common::supervise::{report, snapshot};
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(dir.path().join("email-bot.sqlite3")).unwrap();
+        let outbox = posts::outbox(&db);
+        let name = "delivery confirmation under test";
+        let task = tokio::spawn(delivery_confirmation_loop(db, outbox, 1800, report(name)));
+        let status = || snapshot().into_iter().find(|t| t.name == name).unwrap();
+        for _ in 0..100 {
+            if status().idle_total > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        task.abort();
+        let t = status();
+        assert_eq!((t.idle_total, t.ok_total, t.failed_total), (1, 0, 0));
+        assert_eq!(t.expected, Some(Duration::from_secs(60)));
+        assert_eq!(t.next_due, None);
+    }
 }
