@@ -227,7 +227,8 @@ async fn retry(s: &Setup, db: &Db) {
 fn sent_before_its_thread_was_saved(db: &Db, event: &str) {
     db.with(|c| {
         Ok(c.execute(
-            "UPDATE mxbot_outbox SET state = 'sent', event_id = ?1, acked = 0 WHERE dedup_key LIKE '%:post'",
+            "UPDATE mxbot_outbox SET state = 'sent', event_id = ?1, acked = 0
+             WHERE json_extract(meta, '$.part') = 'post'",
             [event],
         )?)
     })
@@ -573,4 +574,50 @@ async fn a_post_whose_thread_a_stop_cut_off_gets_it_after_the_restart() {
     receive(&s, &db, &reply()).await;
     let seen = s.sends.seen();
     assert_eq!(seen[0].2["m.relates_to"]["event_id"], "$posted:example.org");
+}
+
+/// The outbox rows of the emails posted so far as the image before the ledger keyed them
+/// (`{email}:{room}:post`, a transaction ID of their own); the emails have no attachments.
+fn keyed_as_before(db: &Db) {
+    db.with(|c| {
+        Ok(c.execute(
+            "UPDATE mxbot_outbox SET dedup_key = grp || ':' || room_id || ':post',
+                 txn_id = 'before-' || id
+             WHERE grp IS NOT NULL",
+            [],
+        )?)
+    })
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_reply_to_an_email_from_before_the_update_is_in_its_thread_and_nothing_goes_twice() {
+    let s = Setup::in_rooms(&[ROOM, OTHER]).await;
+    let db = s.db();
+    receive(&s, &db, &first()).await;
+    keyed_as_before(&db);
+    let roots: Vec<(String, String)> = s
+        .sends
+        .seen()
+        .iter()
+        .map(|(room, txn, _)| (room.clone(), format!("$ev-{txn}")))
+        .collect();
+    assert_eq!(roots.len(), 2);
+    drop(db);
+    // the update: the database opened again, the email fetched once more, then its reply
+    let db = s.db();
+    retry(&s, &db).await;
+    receive(&s, &db, &first()).await;
+    receive(&s, &db, &reply()).await;
+    let seen = s.sends.seen();
+    assert_eq!(seen.len(), 4, "{seen:#?}");
+    for (room, root) in roots {
+        let (_, _, answer) = seen[2..].iter().find(|(r, _, _)| *r == room).unwrap();
+        assert!(answer["body"].as_str().unwrap().contains("I bring a rake."));
+        assert_eq!(
+            answer["m.relates_to"],
+            json!({"rel_type": "m.thread", "event_id": root, "m.in_reply_to": {"event_id": root}}),
+            "in {room}"
+        );
+    }
 }
