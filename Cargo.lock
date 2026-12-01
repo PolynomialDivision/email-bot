@@ -1402,7 +1402,7 @@ dependencies = [
 [[package]]
 name = "house-directory"
 version = "0.1.0"
-source = "git+https://github.com/PolynomialDivision/mxbot-common#fff9a30e695f30cb01d00b3cc51c1a8d250bc949"
+source = "git+https://github.com/PolynomialDivision/mxbot-common#87c98396e3138a95a6d63dcd4275928be6f72acf"
 dependencies = [
  "anyhow",
  "ruma",
@@ -2529,7 +2529,7 @@ dependencies = [
 [[package]]
 name = "mxbot-common"
 version = "0.2.0"
-source = "git+https://github.com/PolynomialDivision/mxbot-common#fff9a30e695f30cb01d00b3cc51c1a8d250bc949"
+source = "git+https://github.com/PolynomialDivision/mxbot-common#87c98396e3138a95a6d63dcd4275928be6f72acf"
 dependencies = [
  "anyhow",
  "chrono",
