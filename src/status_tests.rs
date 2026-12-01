@@ -1,9 +1,13 @@
 //! What someone who writes to the list from the chat sees of their mail's delivery, against
 //! the mock homeserver: the message goes through the bot's reply handler, the mail server's
 //! answer is the retry worker's record of it, the list's copy comes in as an email. A restart is
-//! the database and the outbox opened anew.
+//! the database and the outbox opened anew. A mail server that refuses is one on this machine
+//! that answers every connection with a negative greeting.
 
-use std::collections::HashSet;
+use std::{
+    collections::HashSet,
+    sync::{Arc, Mutex},
+};
 
 use mxbot_common::{
     matrix_sdk::{
@@ -26,6 +30,41 @@ use crate::{
     matrix_reply::ReplyState,
 };
 
+/// A mail server on this machine that answers every connection with its greeting (an SMTP
+/// reply line, the test sets it) and hangs up: lettre takes a negative greeting as the server's
+/// answer, for good (5xx) or for now (4xx).
+struct MailServer {
+    port: u16,
+    greeting: Arc<Mutex<String>>,
+}
+
+impl MailServer {
+    async fn start(greeting: &str) -> Self {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let greeting = Arc::new(Mutex::new(greeting.to_owned()));
+        let says = greeting.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let line = format!("{}\r\n", says.lock().unwrap());
+                let _ = socket.write_all(line.as_bytes()).await;
+            }
+        });
+        Self { port, greeting }
+    }
+
+    /// From now on it greets with `greeting`.
+    fn says(&self, greeting: &str) {
+        *self.greeting.lock().unwrap() = greeting.to_owned();
+    }
+}
+
+/// What the mail server says while it cannot take mail for a while.
+const BUSY: &str = "421 4.3.2 Busy, try again later";
+/// What it says when it refuses for good.
+const REFUSED: &str = "554 5.7.1 Relay access denied";
+
 const LIST: &str = "!list:example.org";
 const ALICE: &str = "@alice:example.org";
 /// How long the list has to send a copy back (house-infra's value).
@@ -44,12 +83,15 @@ struct Bench {
     /// The delivery status on the message (`[smtp] delivery_status_on_message`).
     on: bool,
     away: Away,
+    smtp_config: SmtpConfig,
+    mail_server: MailServer,
 }
 
 /// The bot in the list's room, the delivery status on the message `on` or off; new threads
-/// from Matrix allowed; the mail server is away (the handler's own try fails, the test says
-/// when it took a mail). The homeserver keeps the bot's reactions and can be away.
+/// from Matrix allowed; the mail server is busy (the handler's own try fails for now, the test
+/// says when it took a mail). The homeserver keeps the bot's reactions and can be away.
 async fn email_bot(on: bool) -> Bench {
+    let mail_server = MailServer::start(BUSY).await;
     let server = Homeserver::new().await;
     let dir = tempfile::tempdir().unwrap();
     let bot = server
@@ -67,14 +109,15 @@ async fn email_bot(on: bool) -> Bench {
         .unwrap()
         .delivery_status_on_message(on);
     let smtp_config: SmtpConfig = toml::from_str(&format!(
-        "host = \"127.0.0.1\"\nport = 1\nusername = \"list\"\nfrom_address = \"list@example.org\"\n\
+        "host = \"127.0.0.1\"\nport = {port}\nusername = \"list\"\nfrom_address = \"list@example.org\"\n\
          list_address = \"house@example.org\"\nallow_new_threads_from_matrix = true\n\
-         list_confirmation_timeout_secs = {TIMEOUT}"
+         list_confirmation_timeout_secs = {TIMEOUT}",
+        port = mail_server.port,
     ))
     .unwrap();
     let state = ReplyState {
         allowed_repliers: HashSet::new(),
-        smtp_config,
+        smtp_config: smtp_config.clone(),
         smtp_password: "secret".to_owned(),
         db: db.clone(),
         allowed_rooms: mxbot_common::config::RoomAllowList::Only(HashSet::from([
@@ -91,6 +134,8 @@ async fn email_bot(on: bool) -> Bench {
         dir,
         on,
         away,
+        smtp_config,
+        mail_server,
     }
 }
 
@@ -217,6 +262,37 @@ impl Bench {
             .with(|c| {
                 Ok(c.query_row(
                     "SELECT smtp_status FROM message_routes WHERE matrix_event_id = ?1",
+                    [event],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap()
+    }
+
+    /// A round of the retry worker with every mail waiting for its next try due now: each is
+    /// sent again to the mail server (which says what [`MailServer::says`]).
+    async fn retry_round(&self) {
+        self.db
+            .with(|c| {
+                Ok(c.execute(
+                    "UPDATE message_routes SET smtp_next_retry_at = 0
+                     WHERE smtp_status IN ('pending', 'failed')",
+                    [],
+                )?)
+            })
+            .unwrap();
+        let outbox = crate::posts::outbox(&self.db);
+        for item in self.db.get_failed_smtp_routes(10).await.unwrap() {
+            crate::try_again(&self.db, &outbox, &self.smtp_config, "secret", item).await;
+        }
+    }
+
+    /// The tries the mail of `event` had.
+    fn tries(&self, event: &str) -> i64 {
+        self.db
+            .with(|c| {
+                Ok(c.query_row(
+                    "SELECT smtp_attempts FROM message_routes WHERE matrix_event_id = ?1",
                     [event],
                     |r| r.get(0),
                 )?)
@@ -557,4 +633,59 @@ async fn a_message_she_took_away_gets_no_mark_and_no_notice() {
         })
         .unwrap();
     assert_eq!(open, 0, "nothing left to try");
+}
+
+// ── A mail that does not go out ────────────────────────────────────────────────
+
+/// The mail of `event` is tried until the retry worker has nothing left to try.
+async fn until_given_up(bench: &Bench) {
+    for _ in 0..12 {
+        bench.retry_round().await;
+        bench.outbox_round().await;
+    }
+}
+
+#[tokio::test]
+async fn today_a_mail_the_server_refuses_for_good_is_tried_ten_times_and_dropped_in_silence() {
+    let bench = email_bot(true).await;
+    bench.mail_server.says(REFUSED);
+    bench.alice_writes("$alice", "Hello list").await;
+    assert_eq!(bench.tries("$alice"), 1, "the handler's own try");
+    until_given_up(&bench).await;
+    assert_eq!(
+        (bench.status("$alice"), bench.tries("$alice")),
+        ("failed".to_owned(), 10)
+    );
+    assert!(bench.marks("$alice").await.is_empty());
+    assert_eq!(bench.sent().await, [], "nothing in the room");
+}
+
+#[tokio::test]
+async fn today_a_mail_given_up_after_its_tries_leaves_the_room_as_it_was() {
+    let bench = email_bot(true).await;
+    bench.alice_writes("$alice", "Hello list").await;
+    until_given_up(&bench).await;
+    assert_eq!(
+        (bench.status("$alice"), bench.tries("$alice")),
+        ("failed".to_owned(), 10)
+    );
+    assert!(bench.marks("$alice").await.is_empty());
+    assert_eq!(bench.sent().await, [], "nothing in the room");
+}
+
+#[tokio::test]
+async fn a_passing_failure_shows_nothing_and_the_try_that_works_shows_the_mail_taken() {
+    let bench = email_bot(true).await;
+    bench.alice_writes("$alice", "Hello list").await;
+    bench.retry_round().await;
+    bench.outbox_round().await;
+    assert_eq!(
+        (bench.status("$alice"), bench.tries("$alice")),
+        ("failed".to_owned(), 2)
+    );
+    assert_eq!(bench.sent().await, [], "tried again later: nothing shown");
+    bench.mail_server_takes("$alice").await;
+    bench.outbox_round().await;
+    assert_eq!(bench.marks("$alice").await, ["📤"]);
+    assert_eq!(bench.messages().await, Vec::<Value>::new());
 }

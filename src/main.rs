@@ -733,68 +733,7 @@ async fn smtp_retry_loop(
         }
 
         for item in items {
-            let reply: smtp_send::SmtpReply = match serde_json::from_str(&item.smtp_payload) {
-                Ok(r) => r,
-                Err(e) => {
-                    error!(
-                        matrix_event_id = %item.matrix_event_id,
-                        error = %e,
-                        "SMTP retry loop: corrupt payload, parking with max retry_at to stop blocking queue"
-                    );
-                    db.mark_route_failed(&item.matrix_event_id, i64::MAX)
-                        .await
-                        .ok();
-                    round = round.and(Round::GaveUp("a corrupt SMTP payload parked".into()));
-                    continue;
-                }
-            };
-
-            info!(
-                matrix_event_id = %item.matrix_event_id,
-                our_message_id = %reply.our_message_id,
-                attempt = item.attempts + 1,
-                max_attempts = 10,
-                smtp_host = %smtp_config.host,
-                tls_mode = tls_mode,
-                "SMTP retry loop: attempting delivery"
-            );
-            let t = std::time::Instant::now();
-            match smtp_send::send_reply(&smtp_config, &smtp_password, &reply).await {
-                Ok(()) => {
-                    info!(
-                        matrix_event_id = %item.matrix_event_id,
-                        our_message_id = %reply.our_message_id,
-                        attempt = item.attempts + 1,
-                        elapsed_ms = t.elapsed().as_millis(),
-                        "SMTP retry loop: relay accepted message"
-                    );
-                    db.mark_route_smtp_accepted(&item.matrix_event_id)
-                        .await
-                        .ok();
-                    // its delivery status, when shown on the message
-                    outbox.wake();
-                    round = round.and(Round::Ok);
-                }
-                Err(e) => {
-                    let backoff_secs = (60u64 * (1u64 << (item.attempts as u32).min(10))).min(3600);
-                    let next_retry_at = chrono::Utc::now().timestamp() + backoff_secs as i64;
-                    warn!(
-                        matrix_event_id = %item.matrix_event_id,
-                        our_message_id = %reply.our_message_id,
-                        attempt = item.attempts + 1,
-                        max_attempts = 10,
-                        backoff_secs = backoff_secs,
-                        elapsed_ms = t.elapsed().as_millis(),
-                        error = %e,
-                        error_chain = ?e,
-                        "SMTP retry loop: delivery failed, backoff {}s", backoff_secs
-                    );
-                    db.mark_route_failed(&item.matrix_event_id, next_retry_at)
-                        .await
-                        .ok();
-                    round = round.and(Round::Failed(format!("sending a reply by SMTP: {e:#}")));
-                }
-            }
+            round = round.and(try_again(&db, &outbox, &smtp_config, &smtp_password, item).await);
         }
         round.report(&alive);
 
@@ -820,6 +759,82 @@ async fn smtp_retry_loop(
             }
         };
         sleep(sleep_dur).await;
+    }
+}
+
+/// One due mail of the retry worker: sent again, and the outcome recorded on its route.
+async fn try_again(
+    db: &Db,
+    outbox: &posts::Outbox,
+    smtp_config: &config::SmtpConfig,
+    smtp_password: &str,
+    item: db::SmtpRetryItem,
+) -> Round {
+    let tls_mode = if smtp_config.require_smtps {
+        "SMTPS"
+    } else {
+        "STARTTLS"
+    };
+    let reply: smtp_send::SmtpReply = match serde_json::from_str(&item.smtp_payload) {
+        Ok(r) => r,
+        Err(e) => {
+            error!(
+                matrix_event_id = %item.matrix_event_id,
+                error = %e,
+                "SMTP retry loop: corrupt payload, parking with max retry_at to stop blocking queue"
+            );
+            db.mark_route_failed(&item.matrix_event_id, i64::MAX)
+                .await
+                .ok();
+            return Round::GaveUp("a corrupt SMTP payload parked".into());
+        }
+    };
+
+    info!(
+        matrix_event_id = %item.matrix_event_id,
+        our_message_id = %reply.our_message_id,
+        attempt = item.attempts + 1,
+        max_attempts = 10,
+        smtp_host = %smtp_config.host,
+        tls_mode = tls_mode,
+        "SMTP retry loop: attempting delivery"
+    );
+    let t = std::time::Instant::now();
+    match smtp_send::send_reply(smtp_config, smtp_password, &reply).await {
+        Ok(()) => {
+            info!(
+                matrix_event_id = %item.matrix_event_id,
+                our_message_id = %reply.our_message_id,
+                attempt = item.attempts + 1,
+                elapsed_ms = t.elapsed().as_millis(),
+                "SMTP retry loop: relay accepted message"
+            );
+            db.mark_route_smtp_accepted(&item.matrix_event_id)
+                .await
+                .ok();
+            // its delivery status, when shown on the message
+            outbox.wake();
+            Round::Ok
+        }
+        Err(e) => {
+            let backoff_secs = (60u64 * (1u64 << (item.attempts as u32).min(10))).min(3600);
+            let next_retry_at = chrono::Utc::now().timestamp() + backoff_secs as i64;
+            warn!(
+                matrix_event_id = %item.matrix_event_id,
+                our_message_id = %reply.our_message_id,
+                attempt = item.attempts + 1,
+                max_attempts = 10,
+                backoff_secs = backoff_secs,
+                elapsed_ms = t.elapsed().as_millis(),
+                error = %e,
+                error_chain = ?e,
+                "SMTP retry loop: delivery failed, backoff {}s", backoff_secs
+            );
+            db.mark_route_failed(&item.matrix_event_id, next_retry_at)
+                .await
+                .ok();
+            Round::Failed(format!("sending a reply by SMTP: {e:#}"))
+        }
     }
 }
 
