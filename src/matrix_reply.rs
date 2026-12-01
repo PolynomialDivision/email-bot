@@ -403,14 +403,14 @@ async fn deliver(state: ReplyState, event_id: String, smtp_reply: SmtpReply) {
                 next_retry_in_secs = 60,
                 "SMTP delivery failed: marking route FAILED, retry in 60s"
             );
-            if let Err(db_err) = state.db.mark_route_failed(event_id, next_retry_at).await {
-                warn!(event_id = event_id, error = %db_err, "Failed to mark route FAILED");
-            } else {
-                debug!(
-                    event_id = event_id,
-                    "Route state: FAILED (scheduled for retry)"
-                );
-            }
+            crate::record_failure(
+                &state.db,
+                &state.outbox,
+                event_id,
+                next_retry_at,
+                &crate::smtp_send::failure_of(&e),
+            )
+            .await;
         }
     }
 }

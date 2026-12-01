@@ -147,6 +147,70 @@ pub async fn send_reply(config: &SmtpConfig, password: &str, reply: &SmtpReply) 
     Ok(())
 }
 
+/// Why a mail did not go out, as the room may read it: no host, address or text of the mail.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SmtpFailure {
+    /// The mail server refused it for good (a 5xx answer): it is not tried again.
+    pub permanent: bool,
+    /// The server's status code and reason in one shortened line, or what went wrong without
+    /// an answer of the server.
+    pub line: String,
+}
+
+/// The longest reason shown, in characters.
+const REASON_CHARS: usize = 160;
+
+/// What [`send_reply`]'s error says about the mail: the server's answer (lettre's error under
+/// the context), else that there was none.
+pub fn failure_of(error: &anyhow::Error) -> SmtpFailure {
+    let Some(smtp) = error.downcast_ref::<lettre::transport::smtp::Error>() else {
+        return SmtpFailure {
+            permanent: false,
+            line: "the mail could not be put together".to_owned(),
+        };
+    };
+    match smtp.status() {
+        Some(code) => SmtpFailure {
+            permanent: smtp.is_permanent(),
+            line: answer_line(
+                &code.to_string(),
+                &std::error::Error::source(smtp)
+                    .map(ToString::to_string)
+                    .unwrap_or_default(),
+            ),
+        },
+        None if smtp.is_tls() => SmtpFailure {
+            permanent: false,
+            line: "no secure connection to the mail server".to_owned(),
+        },
+        None => SmtpFailure {
+            permanent: false,
+            line: "no answer from the mail server".to_owned(),
+        },
+    }
+}
+
+/// `code` and `reason` in one line: whitespace and control characters collapsed, the reason cut
+/// to [`REASON_CHARS`].
+fn answer_line(code: &str, reason: &str) -> String {
+    let words: Vec<&str> = reason
+        .split(|c: char| c.is_whitespace() || c.is_control())
+        .filter(|word| !word.is_empty())
+        .collect();
+    let reason = words.join(" ");
+    let mut line = code.to_owned();
+    if !reason.is_empty() {
+        line.push(' ');
+        if reason.chars().count() > REASON_CHARS {
+            line.extend(reason.chars().take(REASON_CHARS - 1));
+            line.push('…');
+        } else {
+            line.push_str(&reason);
+        }
+    }
+    line
+}
+
 fn build_email(config: &SmtpConfig, reply: &SmtpReply) -> Result<Message> {
     // From display name: "Alice (Matrix: @alice:example.org)"
     // DMARC is unaffected. The domain inside <addr> stays as our own sending domain.
@@ -297,8 +361,35 @@ fn sanitize_header_value(s: &str) -> String {
 mod tests {
     use mail_parser::MessageParser;
 
-    use super::{build_email, SmtpReply};
+    use super::{answer_line, build_email, failure_of, SmtpFailure, SmtpReply};
     use crate::config::SmtpConfig;
+
+    #[test]
+    fn the_servers_answer_is_one_shortened_line() {
+        assert_eq!(
+            answer_line("554", "5.7.1 Relay access denied"),
+            "554 5.7.1 Relay access denied"
+        );
+        assert_eq!(
+            answer_line("550", "5.1.1 No such user\r\n  here\tor there"),
+            "550 5.1.1 No such user here or there"
+        );
+        assert_eq!(answer_line("421", ""), "421");
+        let long = answer_line("552", &"x".repeat(400));
+        assert_eq!(long.chars().count(), 4 + 160);
+        assert!(long.ends_with('…'));
+    }
+
+    #[test]
+    fn an_error_without_the_servers_answer_says_so() {
+        assert_eq!(
+            failure_of(&anyhow::anyhow!("SMTP: parsing from_address 'x' failed")),
+            SmtpFailure {
+                permanent: false,
+                line: "the mail could not be put together".to_owned()
+            }
+        );
+    }
 
     fn config() -> SmtpConfig {
         SmtpConfig {

@@ -135,9 +135,9 @@ pub struct SmtpConfig {
     pub list_confirmation_timeout_secs: Option<u64>,
     /// The delivery status shows on the message a mail was written from, as the bot's one
     /// reaction on it (📤 the mail server took it, ✅ the list's copy came back, ⚠️ it did not
-    /// within `list_confirmation_timeout_secs`), and the notice of an unconfirmed delivery is an
-    /// answer in that message's thread. false: no reactions, the notice loose in the room (as
-    /// before).
+    /// within `list_confirmation_timeout_secs`, ❌ it did not go out), and the notices of an
+    /// unconfirmed delivery and of a mail not sent are answers in that message's thread. false:
+    /// no reactions, the notices loose in the room.
     #[serde(default = "default_true")]
     pub delivery_status_on_message: bool,
 }

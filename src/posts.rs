@@ -19,8 +19,8 @@
 //! the ledger). The thread mapping (`thread_map`) is kept for the emails posted before the outbox
 //! kept them, and for threads started from Matrix.
 //!
-//! The same outbox carries the delivery status of replies written from the chat and the
-//! notices of unconfirmed deliveries ([`crate::delivery_status`]).
+//! The same outbox carries the delivery status of replies written from the chat, the notices
+//! of unconfirmed deliveries and those of mails that did not go out ([`crate::delivery_status`]).
 
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
@@ -289,6 +289,9 @@ impl Sender for EmailSender {
         }
         if row.meta["notice"].is_string() {
             return delivery_status::post_notice(room, row, retry).await;
+        }
+        if row.meta["not_sent"].is_string() {
+            return delivery_status::post_not_sent(room, row, retry).await;
         }
         let (Some(key), Some(part)) = (row.meta["email"].as_str(), row.meta["part"].as_str())
         else {

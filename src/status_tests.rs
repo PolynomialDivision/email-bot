@@ -148,6 +148,18 @@ impl Bench {
 
     /// As [`Self::alice_writes`], in the thread of `root` when given (an email's post).
     async fn alice_answers(&self, event: &str, text: &str, root: Option<&str>) {
+        self.alice_answers_and_waits(event, text, root, "failed")
+            .await;
+    }
+
+    /// As [`Self::alice_answers`], the handler's own try ending its mail in `status`.
+    async fn alice_answers_and_waits(
+        &self,
+        event: &str,
+        text: &str,
+        root: Option<&str>,
+        status: &str,
+    ) {
         let mut message = events(room(LIST), &UserId::parse(ALICE).unwrap())
             .text_msg(text)
             .event_id(<&EventId>::try_from(event).unwrap());
@@ -161,12 +173,12 @@ impl Bench {
             .await;
         // the handler's own try, in a task of its own, fails at once
         for _ in 0..100 {
-            if self.status(event) == "failed" {
+            if self.status(event) == status {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
-        assert_eq!(self.status(event), "failed");
+        assert_eq!(self.status(event), status);
     }
 
     /// Alice takes her message `event` away (the server serves it redacted from now on).
@@ -645,32 +657,178 @@ async fn until_given_up(bench: &Bench) {
     }
 }
 
-#[tokio::test]
-async fn today_a_mail_the_server_refuses_for_good_is_tried_ten_times_and_dropped_in_silence() {
-    let bench = email_bot(true).await;
-    bench.mail_server.says(REFUSED);
-    bench.alice_writes("$alice", "Hello list").await;
-    assert_eq!(bench.tries("$alice"), 1, "the handler's own try");
-    until_given_up(&bench).await;
+/// What she reads when her mail did not go out: her name (a pill that notifies her), why, the
+/// server's answer.
+fn not_sent_body(refused: bool, answer: &str) -> String {
+    let why = if refused {
+        "the mail server refused your message, so it did not reach the list."
+    } else {
+        "the mail server did not take your message after 10 tries, so it did not reach the list."
+    };
+    format!("❌ Email not sent\n\nalice, {why}\n📭 {answer}")
+}
+
+/// The one not-sent notice among `messages`, checked: `m.text`, notifying Alice, the body, and
+/// in the thread `root` answering `event` (or loose without a root).
+fn assert_not_sent(messages: &[Value], refused: bool, answer: &str, thread: Option<(&str, &str)>) {
+    assert_eq!(messages.len(), 1, "one notice: {messages:?}");
+    let notice = &messages[0];
     assert_eq!(
-        (bench.status("$alice"), bench.tries("$alice")),
-        ("failed".to_owned(), 10)
+        notice["msgtype"], "m.text",
+        "a text, not a notice: it notifies"
     );
-    assert!(bench.marks("$alice").await.is_empty());
-    assert_eq!(bench.sent().await, [], "nothing in the room");
+    assert_eq!(notice["body"], not_sent_body(refused, answer));
+    assert_eq!(notice["m.mentions"], json!({"user_ids": [ALICE]}));
+    assert!(
+        notice["formatted_body"]
+            .as_str()
+            .unwrap()
+            .contains("https://matrix.to/#/@alice:example.org"),
+        "her pill: {notice}"
+    );
+    match thread {
+        Some((root, event)) => assert_eq!(
+            notice["m.relates_to"],
+            json!({"rel_type": "m.thread", "event_id": root, "m.in_reply_to": {"event_id": event}})
+        ),
+        None => assert!(notice.get("m.relates_to").is_none(), "loose: {notice}"),
+    }
 }
 
 #[tokio::test]
-async fn today_a_mail_given_up_after_its_tries_leaves_the_room_as_it_was() {
+async fn a_mail_the_server_refuses_for_good_shows_not_sent_and_tells_her_in_its_thread() {
     let bench = email_bot(true).await;
-    bench.alice_writes("$alice", "Hello list").await;
+    bench.mail_server.says(REFUSED);
+    bench
+        .alice_answers_and_waits("$alice", "Hello list", None, "not_sent")
+        .await;
+    assert_eq!(
+        bench.tries("$alice"),
+        1,
+        "refused for good: not tried again"
+    );
+    bench.outbox_round().await;
+    assert_eq!(bench.marks("$alice").await, ["❌"]);
+    assert_not_sent(
+        &bench.messages().await,
+        true,
+        REFUSED,
+        Some(("$alice", "$alice")),
+    );
+    until_given_up(&bench).await;
+    assert_eq!(bench.tries("$alice"), 1);
+    assert_eq!(bench.messages().await.len(), 1, "told once");
+}
+
+#[tokio::test]
+async fn a_mail_given_up_after_its_tries_shows_not_sent_with_the_servers_last_answer() {
+    let bench = email_bot(true).await;
+    bench.posted_email("$post", "m1@example.org");
+    bench
+        .alice_answers("$alice", "I bring a rake", Some("$post"))
+        .await;
+    for _ in 0..8 {
+        bench.retry_round().await;
+        bench.outbox_round().await;
+    }
+    assert_eq!(
+        (bench.status("$alice"), bench.tries("$alice")),
+        ("failed".to_owned(), 9)
+    );
+    assert_eq!(bench.sent().await, [], "still tried: nothing shown");
+    bench.mail_server.says("452 4.2.2 Mailbox full,\r\n");
     until_given_up(&bench).await;
     assert_eq!(
         (bench.status("$alice"), bench.tries("$alice")),
-        ("failed".to_owned(), 10)
+        ("not_sent".to_owned(), 10)
     );
+    assert_eq!(bench.marks("$alice").await, ["❌"]);
+    assert_not_sent(
+        &bench.messages().await,
+        false,
+        "452 4.2.2 Mailbox full,",
+        Some(("$post", "$alice")),
+    );
+}
+
+#[tokio::test]
+async fn switched_off_a_mail_not_sent_gets_no_mark_and_its_notice_loose_in_the_room() {
+    let bench = email_bot(false).await;
+    bench.mail_server.says(REFUSED);
+    bench
+        .alice_answers_and_waits("$alice", "Hello list", None, "not_sent")
+        .await;
+    bench.outbox_round().await;
     assert!(bench.marks("$alice").await.is_empty());
-    assert_eq!(bench.sent().await, [], "nothing in the room");
+    assert_not_sent(&bench.messages().await, true, REFUSED, None);
+    let kinds: Vec<_> = bench
+        .sent()
+        .await
+        .into_iter()
+        .map(|(kind, _)| kind)
+        .collect();
+    assert_eq!(kinds, ["m.room.message"], "no reaction");
+}
+
+#[tokio::test]
+async fn a_restart_between_the_failure_and_its_notice_shows_it_once() {
+    let mut bench = email_bot(true).await;
+    bench.mail_server.says(REFUSED);
+    bench
+        .alice_answers_and_waits("$alice", "Hello list", None, "not_sent")
+        .await;
+    bench.restart();
+    bench.outbox_round().await;
+    assert_eq!(bench.marks("$alice").await, ["❌"]);
+    bench.restart();
+    bench.due_now();
+    bench.outbox_round().await;
+    assert_eq!(bench.marks("$alice").await, ["❌"]);
+    assert_not_sent(
+        &bench.messages().await,
+        true,
+        REFUSED,
+        Some(("$alice", "$alice")),
+    );
+}
+
+#[tokio::test]
+async fn not_sent_while_the_homeserver_is_away_comes_once_it_is_back() {
+    testing::quick_retries();
+    let mut bench = email_bot(true).await;
+    bench.mail_server.says(REFUSED);
+    bench
+        .alice_answers_and_waits("$alice", "Hello list", None, "not_sent")
+        .await;
+    bench.away.set(true);
+    bench.outbox_round().await;
+    bench.away.set(false);
+    assert!(bench.marks("$alice").await.is_empty());
+    assert_eq!(bench.messages().await, Vec::<Value>::new());
+    bench.restart();
+    bench.due_now();
+    bench.outbox_round().await;
+    bench.due_now();
+    bench.outbox_round().await;
+    assert_eq!(bench.marks("$alice").await, ["❌"]);
+    assert_not_sent(
+        &bench.messages().await,
+        true,
+        REFUSED,
+        Some(("$alice", "$alice")),
+    );
+}
+
+#[tokio::test]
+async fn a_message_she_took_away_gets_no_not_sent_mark_and_no_notice() {
+    let bench = email_bot(true).await;
+    bench.mail_server.says(REFUSED);
+    bench.alice_deletes("$alice").await;
+    bench
+        .alice_answers_and_waits("$alice", "Hello list", None, "not_sent")
+        .await;
+    bench.outbox_round().await;
+    assert_eq!(bench.sent().await, [], "nothing on or about it");
 }
 
 #[tokio::test]

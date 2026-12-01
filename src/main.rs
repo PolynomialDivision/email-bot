@@ -830,10 +830,47 @@ async fn try_again(
                 error_chain = ?e,
                 "SMTP retry loop: delivery failed, backoff {}s", backoff_secs
             );
-            db.mark_route_failed(&item.matrix_event_id, next_retry_at)
-                .await
-                .ok();
+            record_failure(
+                db,
+                outbox,
+                &item.matrix_event_id,
+                next_retry_at,
+                &smtp_send::failure_of(&e),
+            )
+            .await;
             Round::Failed(format!("sending a reply by SMTP: {e:#}"))
+        }
+    }
+}
+
+/// Record that the mail of the reply `matrix_event_id` failed (`failure`): tried again at
+/// `next_retry_at`, or, refused for good or out of tries, not sent, and its writer told
+/// (the outbox woken for that).
+pub(crate) async fn record_failure(
+    db: &Db,
+    outbox: &posts::Outbox,
+    matrix_event_id: &str,
+    next_retry_at: i64,
+    failure: &smtp_send::SmtpFailure,
+) {
+    match db
+        .record_smtp_failure(matrix_event_id, next_retry_at, failure)
+        .await
+    {
+        Ok(db::AfterFailure::NotSent) => {
+            warn!(
+                matrix_event_id = %matrix_event_id,
+                refused = failure.permanent,
+                "Mail not sent, given up: its writer is told"
+            );
+            outbox.wake();
+        }
+        Ok(db::AfterFailure::Retried) => {
+            debug!(matrix_event_id = %matrix_event_id, "Route state: FAILED (scheduled for retry)")
+        }
+        Ok(db::AfterFailure::Untouched) => {}
+        Err(e) => {
+            warn!(matrix_event_id = %matrix_event_id, error = %e, "Failed to mark route FAILED")
         }
     }
 }

@@ -4,6 +4,7 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::path::Path;
 
 use crate::delivery_status::{self, State};
+use crate::smtp_send::{SmtpFailure, SmtpReply};
 
 pub struct RouteRecord {
     pub email_message_id: String,
@@ -22,6 +23,20 @@ pub struct ConfirmationMatch {
     pub matrix_event_id: String,
     pub previous_status: String,
 }
+
+/// What became of a reply whose mail failed to go out.
+#[derive(Debug, PartialEq, Eq)]
+pub enum AfterFailure {
+    /// Tried again later.
+    Retried,
+    /// Not sent, for good: its mark and notice are queued.
+    NotSent,
+    /// Not waiting for the mail server any more (another try got further): left as it is.
+    Untouched,
+}
+
+/// The tries of a reply's mail (the handler's own and the retry worker's) before it is given up.
+pub const MAX_SMTP_ATTEMPTS: i64 = 10;
 
 /// How long a reply being sent inline is left to that send before the retry worker may take
 /// it: well above one SMTP exchange (lettre gives each command a minute).
@@ -582,6 +597,91 @@ impl Db {
             })
             .await
             .context("queue_unconfirmed_notices")
+    }
+
+    /// The mail of the reply `matrix_event_id` failed to go out (`failure`): tried again at
+    /// `next_retry_at`, unless the mail server refused it for good or this was its last try
+    /// ([`MAX_SMTP_ATTEMPTS`]). Then it is not sent (`smtp_status` `not_sent`), and the notice
+    /// for its writer is queued in the same transaction (with the status on the message, its ❌
+    /// first): each once, also across a restart.
+    pub async fn record_smtp_failure(
+        &self,
+        matrix_event_id: &str,
+        next_retry_at: i64,
+        failure: &SmtpFailure,
+    ) -> Result<AfterFailure> {
+        let matrix_event_id = matrix_event_id.to_owned();
+        let failure = failure.clone();
+        let on = self.status_on_message;
+        self.inner
+            .run(move |conn| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let route: Option<(i64, Option<String>, Option<String>)> = tx
+                    .query_row(
+                        "SELECT smtp_attempts, room_id, smtp_payload FROM message_routes \
+                         WHERE matrix_event_id = ?1 AND smtp_status IN ('pending', 'failed')",
+                        [&matrix_event_id],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .optional()?;
+                let Some((attempts, room, payload)) = route else {
+                    return Ok(AfterFailure::Untouched);
+                };
+                if !failure.permanent && attempts + 1 < MAX_SMTP_ATTEMPTS {
+                    tx.execute(
+                        "UPDATE message_routes \
+                         SET smtp_status = 'failed', smtp_attempts = smtp_attempts + 1, \
+                             smtp_next_retry_at = ?1 \
+                         WHERE matrix_event_id = ?2",
+                        params![next_retry_at, matrix_event_id],
+                    )?;
+                    tx.commit()?;
+                    return Ok(AfterFailure::Retried);
+                }
+                tx.execute(
+                    "UPDATE message_routes \
+                     SET smtp_status = 'not_sent', smtp_attempts = smtp_attempts + 1, \
+                         smtp_next_retry_at = NULL \
+                     WHERE matrix_event_id = ?1",
+                    [&matrix_event_id],
+                )?;
+                if let Some(room) = room.and_then(|room| OwnedRoomId::try_from(room).ok()) {
+                    if on {
+                        queue_mark(
+                            &tx,
+                            &matrix_event_id,
+                            Some(room.to_string()),
+                            State::NotSent,
+                        )?;
+                    }
+                    // who wrote it, from the mail as it was kept (her ID and name, nothing else)
+                    let writer = payload
+                        .and_then(|payload| serde_json::from_str::<SmtpReply>(&payload).ok())
+                        .and_then(|reply| {
+                            mxbot_common::matrix_sdk::ruma::OwnedUserId::try_from(
+                                reply.sender_matrix_id,
+                            )
+                            .ok()
+                            .map(|user| (user, reply.display_name))
+                        });
+                    outbox::enqueue(
+                        &tx,
+                        &delivery_status::not_sent_row(
+                            &matrix_event_id,
+                            &room,
+                            &failure,
+                            writer
+                                .as_ref()
+                                .map(|(user, name)| (user.as_ref(), name.as_str())),
+                            on,
+                        ),
+                    )?;
+                }
+                tx.commit()?;
+                Ok(AfterFailure::NotSent)
+            })
+            .await
+            .context("record_smtp_failure")
     }
 
     /// Increment attempt counter and schedule next retry.

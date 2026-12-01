@@ -56,8 +56,10 @@ list_address = "list@lists.example.com"  # mailing list posting address (To + Re
 # list_confirmation_timeout_secs = 3600  # optional: notify after 1h without a list echo; never auto-resends
 # The delivery status shows on the message a mail was written from, as the bot's one reaction
 # on it: 📤 the mail server took it, ✅ the list's copy came back, ⚠️ it did not within
-# list_confirmation_timeout_secs (then the notice is an answer in that message's thread).
-# A message deleted meanwhile gets neither. false: no reactions, the notice loose in the room.
+# list_confirmation_timeout_secs (then the notice is an answer in that message's thread),
+# ❌ it did not go out (refused for good, or 10 tries used up: a notice in the thread names its
+# writer and gives the server's answer). A message deleted meanwhile gets neither.
+# false: no reactions, the notices loose in the room.
 # delivery_status_on_message = true
 
 [limits]
