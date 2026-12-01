@@ -847,3 +847,85 @@ async fn a_passing_failure_shows_nothing_and_the_try_that_works_shows_the_mail_t
     assert_eq!(bench.marks("$alice").await, ["📤"]);
     assert_eq!(bench.messages().await, Vec::<Value>::new());
 }
+
+/// Every event the bot's own code logs on this thread (target `email_bot…`), with its fields.
+#[derive(Clone, Default)]
+struct LogLines(Arc<Mutex<Vec<String>>>);
+
+impl tracing::Subscriber for LogLines {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Fields(String);
+        impl tracing::field::Visit for Fields {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0.push_str(&format!(" {}={value:?}", field.name()));
+            }
+        }
+        if !event.metadata().target().starts_with("email_bot") {
+            return;
+        }
+        let mut fields = Fields(event.metadata().target().to_owned());
+        event.record(&mut fields);
+        self.0.lock().unwrap().push(fields.0);
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+#[tokio::test]
+async fn the_log_has_no_subject_and_no_text_of_a_mail_sent_or_received() {
+    let lines = LogLines::default();
+    let _logging = tracing::subscriber::set_default(lines.clone());
+    let bench = email_bot(true).await;
+    // a new thread from the chat: its first line is the mail's subject
+    bench
+        .alice_writes("$alice", "Zebra crossing on Friday\nbring a zebra costume")
+        .await;
+    bench.retry_round().await;
+    // an answer to an email the bot posted: the mail goes out under that email's subject
+    bench.posted_email("$garden", "<garden@example.org>");
+    bench
+        .alice_answers("$answer", "Zebras welcome", Some("$garden"))
+        .await;
+    // a mail coming in
+    let raw =
+        "From: Bob <bob@example.org>\r\nTo: house@example.org\r\nList-Id: <house.example.org>\r\n\
+               Subject: Zebra party\r\nMessage-ID: <party@example.org>\r\n\r\nzebra stripes\r\n";
+    let raw = RawEmail {
+        uid: 8,
+        mailbox: "INBOX".to_owned(),
+        raw: raw.as_bytes().to_vec(),
+    };
+    let list = MailingListConfig {
+        list_id: Some("house.example.org".to_owned()),
+        ..Default::default()
+    };
+    crate::handle_email(&bench.bot, &raw, &bench.db, &list, &LimitsConfig::default()).await;
+    let lines = lines.0.lock().unwrap().clone();
+    for wanted in [
+        "SMTP: sending Matrix-originated email",
+        "Thread root found",
+        "MIME: headers parsed",
+        "Email parsed",
+    ] {
+        assert!(
+            lines.iter().any(|line| line.contains(wanted)),
+            "no line {wanted:?} in {lines:#?}"
+        );
+    }
+    let told: Vec<_> = lines
+        .iter()
+        .filter(|line| {
+            let line = line.to_lowercase();
+            line.contains("zebra") || line.contains("garden day")
+        })
+        .collect();
+    assert!(told.is_empty(), "text or subject in the log: {told:#?}");
+}

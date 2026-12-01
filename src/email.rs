@@ -263,7 +263,6 @@ pub fn parse(raw: &RawEmail, limits: &LimitsConfig) -> Result<ParsedEmail> {
     debug!(
         uid = raw.uid,
         message_id = %message_id,
-        subject = %subject,
         from = %from_email,
         has_in_reply_to = in_reply_to.is_some(),
         references_count = references.len(),

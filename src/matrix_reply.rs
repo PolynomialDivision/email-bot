@@ -138,7 +138,6 @@ async fn handle_thread_reply(
                 event_id = event_id,
                 thread_root_event_id = %thread_root_event_id,
                 email_message_id = %r.email_message_id,
-                subject = ?r.subject,
                 origin = %r.origin,
                 "Thread root found: proceeding"
             );
@@ -357,7 +356,6 @@ async fn send_matrix_email(
         display_name = %display_name,
         our_message_id = %smtp_reply.our_message_id,
         in_reply_to = %smtp_reply.in_reply_to,
-        subject = ?subject,
         body_len = body_len,
         action
     );

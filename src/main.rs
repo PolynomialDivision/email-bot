@@ -446,7 +446,6 @@ async fn handle_email(
     debug!(
         uid = uid,
         message_id = %parsed.message_id,
-        subject = %parsed.subject,
         from = %parsed.from_email,
         "Email parsed"
     );

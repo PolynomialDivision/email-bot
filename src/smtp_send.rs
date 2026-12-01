@@ -100,7 +100,6 @@ pub async fn send_reply(config: &SmtpConfig, password: &str, reply: &SmtpReply) 
         to = %config.list_address,
         message_id = %reply.our_message_id,
         in_reply_to = if reply.is_thread_reply() { reply.in_reply_to.as_str() } else { "" },
-        subject = %reply.subject,
         display_name = %reply.display_name,
         is_thread_reply = reply.is_thread_reply(),
         "SMTP: sending Matrix-originated email"
