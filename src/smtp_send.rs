@@ -310,6 +310,7 @@ mod tests {
             require_smtps: true,
             allow_new_threads_from_matrix: true,
             list_confirmation_timeout_secs: None,
+            delivery_status_on_message: true,
         }
     }
 

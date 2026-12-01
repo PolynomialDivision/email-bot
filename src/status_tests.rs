@@ -6,8 +6,15 @@
 use std::collections::HashSet;
 
 use mxbot_common::{
-    matrix_sdk::ruma::{EventId, RoomId, UserId},
-    testing::{self, events, Homeserver},
+    matrix_sdk::{
+        ruma::{EventId, RoomId, UserId},
+        Room,
+    },
+    testing::{
+        self, events,
+        wiremock::{matchers, Mock, ResponseTemplate},
+        Away, Homeserver,
+    },
     Bot,
 };
 use serde_json::{json, Value};
@@ -34,11 +41,15 @@ struct Bench {
     inbound: mxbot_common::dispatch::Inbound,
     db: Db,
     dir: tempfile::TempDir,
+    /// The delivery status on the message (`[smtp] delivery_status_on_message`).
+    on: bool,
+    away: Away,
 }
 
-/// The bot in the list's room; new threads from Matrix allowed; the mail server is away (the
-/// handler's own try fails, the test says when it took a mail).
-async fn email_bot() -> Bench {
+/// The bot in the list's room, the delivery status on the message `on` or off; new threads
+/// from Matrix allowed; the mail server is away (the handler's own try fails, the test says
+/// when it took a mail). The homeserver keeps the bot's reactions and can be away.
+async fn email_bot(on: bool) -> Bench {
     let server = Homeserver::new().await;
     let dir = tempfile::tempdir().unwrap();
     let bot = server
@@ -50,7 +61,11 @@ async fn email_bot() -> Bench {
         .unwrap();
     server.join(&bot, room(LIST)).await;
     server.accept_sends().await;
-    let db = Db::open(dir.path().join("email-bot.sqlite3")).unwrap();
+    server.serves_reactions_it_made().await;
+    let away = server.away().await;
+    let db = Db::open(dir.path().join("email-bot.sqlite3"))
+        .unwrap()
+        .delivery_status_on_message(on);
     let smtp_config: SmtpConfig = toml::from_str(&format!(
         "host = \"127.0.0.1\"\nport = 1\nusername = \"list\"\nfrom_address = \"list@example.org\"\n\
          list_address = \"house@example.org\"\nallow_new_threads_from_matrix = true\n\
@@ -65,6 +80,7 @@ async fn email_bot() -> Bench {
         allowed_rooms: mxbot_common::config::RoomAllowList::Only(HashSet::from([
             room(LIST).to_owned()
         ])),
+        outbox: crate::posts::outbox(&db),
     };
     let inbound = crate::inbound(&bot, Some(state)).start().await.unwrap();
     Bench {
@@ -73,6 +89,8 @@ async fn email_bot() -> Bench {
         inbound,
         db,
         dir,
+        on,
+        away,
     }
 }
 
@@ -80,10 +98,19 @@ impl Bench {
     /// Alice writes `text` into the list's room as `event` (a new thread on the list); the bot
     /// takes it up and its own try at the mail server fails.
     async fn alice_writes(&self, event: &str, text: &str) {
-        let message = events(room(LIST), &UserId::parse(ALICE).unwrap())
+        self.alice_answers(event, text, None).await;
+    }
+
+    /// As [`Self::alice_writes`], in the thread of `root` when given (an email's post).
+    async fn alice_answers(&self, event: &str, text: &str, root: Option<&str>) {
+        let mut message = events(room(LIST), &UserId::parse(ALICE).unwrap())
             .text_msg(text)
-            .event_id(<&EventId>::try_from(event).unwrap())
-            .into_raw_sync();
+            .event_id(<&EventId>::try_from(event).unwrap());
+        if let Some(root) = root {
+            let root = <&EventId>::try_from(root).unwrap();
+            message = message.in_thread(root, root);
+        }
+        let message = message.into_raw_sync();
         self.server
             .deliver(&self.bot.client, &self.inbound, room(LIST), [message])
             .await;
@@ -95,6 +122,82 @@ impl Bench {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         assert_eq!(self.status(event), "failed");
+    }
+
+    /// Alice takes her message `event` away (the server serves it redacted from now on).
+    async fn alice_deletes(&self, event: &str) {
+        let path = format!(
+            r"/rooms/[^/]+/event/(%24|\$){}",
+            event.trim_start_matches('$')
+        );
+        Mock::given(matchers::method("GET"))
+            .and(matchers::path_regex(path))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "type": "m.room.message", "event_id": event, "room_id": LIST, "sender": ALICE,
+                "origin_server_ts": 1, "content": {},
+                "unsigned": {"redacted_because": {"type": "m.room.redaction", "event_id": "$r",
+                    "sender": ALICE, "origin_server_ts": 2, "redacts": event, "content": {}}},
+            })))
+            .with_priority(1)
+            .mount(self.server.server().server())
+            .await;
+    }
+
+    /// An email the bot posted as `event` (Message-ID `message_id`): a reply to it goes to
+    /// the list.
+    fn posted_email(&self, event: &str, message_id: &str) {
+        self.db
+            .with(|c| {
+                crate::db::store_route(
+                    c,
+                    event,
+                    message_id,
+                    Some(message_id),
+                    Some("Garden day"),
+                    "email",
+                )
+            })
+            .unwrap();
+    }
+
+    /// The bot stops and starts again: its database and outbox opened anew.
+    fn restart(&mut self) {
+        self.db = Db::open(self.dir.path().join("email-bot.sqlite3"))
+            .unwrap()
+            .delivery_status_on_message(self.on);
+    }
+
+    /// Make everything waiting in the outbox due now (its pause over).
+    fn due_now(&self) {
+        self.db
+            .with(|c| Ok(c.execute("UPDATE mxbot_outbox SET next_try_at = 0", [])?))
+            .unwrap();
+    }
+
+    /// The bot's reactions on `event`, as the server holds them.
+    async fn marks(&self, event: &str) -> Vec<String> {
+        mxbot_common::reaction::collect(&self.room(), <&EventId>::try_from(event).unwrap())
+            .await
+            .unwrap()
+            .own()
+            .keys()
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn room(&self) -> Room {
+        self.bot.client.get_room(room(LIST)).unwrap()
+    }
+
+    /// The bot's messages in the list's room (no reactions, no redactions): their content.
+    async fn messages(&self) -> Vec<Value> {
+        self.sent()
+            .await
+            .into_iter()
+            .filter(|(kind, _)| kind == "m.room.message")
+            .map(|(_, content)| content)
+            .collect()
     }
 
     /// The mail of `event` is being sent (the answer of the mail server is awaited).
@@ -165,13 +268,15 @@ impl Bench {
             &self.db,
             &crate::posts::outbox(&self.db),
             TIMEOUT,
-            &mxbot_common::supervise::report("delivery confirmation under test"),
+            &mxbot_common::supervise::report("delivery confirmation of the status tests"),
         )
         .await;
     }
 
-    /// A round of the outbox loop (without its wait).
+    /// A round of the outbox loop (without its wait), after a restart the outbox's
+    /// reconciling first.
     async fn outbox_round(&self) {
+        crate::posts::outbox(&self.db).reconcile().await.unwrap();
         let limits = LimitsConfig::default();
         let outbox = crate::posts::outbox(&self.db).with_policy(mxbot_common::outbox::Policy {
             retry: mxbot_common::send::Retry::default().attempts(1),
@@ -209,12 +314,12 @@ fn notice(event: &str) -> String {
     )
 }
 
-// ── Before the delivery status on the message (and with it switched off) ─────
+// ── Switched off: as before the delivery status on the message ────────────────
 
 #[tokio::test]
-async fn today_a_mail_from_the_chat_gets_no_answer_and_unconfirmed_a_notice_loose_in_the_room() {
-    let bench = email_bot().await;
-    let _ = &bench.dir;
+async fn switched_off_a_mail_from_the_chat_gets_no_answer_and_unconfirmed_a_notice_loose_in_the_room(
+) {
+    let bench = email_bot(false).await;
     bench.alice_writes("$alice", "Hello list").await;
     bench.outbox_round().await;
     assert_eq!(bench.sent().await, [], "taken up: nothing in the room");
@@ -245,8 +350,8 @@ async fn today_a_mail_from_the_chat_gets_no_answer_and_unconfirmed_a_notice_loos
 }
 
 #[tokio::test]
-async fn today_a_mail_whose_list_copy_comes_in_time_gets_nothing_at_all() {
-    let bench = email_bot().await;
+async fn switched_off_a_mail_whose_list_copy_comes_in_time_gets_nothing_at_all() {
+    let bench = email_bot(false).await;
     bench.alice_writes("$alice", "Hello list").await;
     bench.mail_server_takes("$alice").await;
     bench.list_copy_of("$alice").await;
@@ -264,4 +369,192 @@ async fn today_a_mail_whose_list_copy_comes_in_time_gets_nothing_at_all() {
     bench.outbox_round().await;
     assert_eq!(bench.status("$early"), "list_confirmed");
     assert_eq!(bench.sent().await, []);
+}
+
+// ── The delivery status on the message ─────────────────────────────────────────
+
+/// The notice in the thread `root`, answering `event`.
+fn notice_in_thread(event: &str, root: &str) -> Value {
+    json!({"msgtype": "m.text", "body": notice(event), "m.mentions": {},
+           "m.relates_to": {"rel_type": "m.thread", "event_id": root,
+                            "m.in_reply_to": {"event_id": event}}})
+}
+
+#[tokio::test]
+async fn taken_then_confirmed_her_message_shows_one_state_after_the_other() {
+    let bench = email_bot(true).await;
+    bench.alice_writes("$alice", "Hello list").await;
+    bench.outbox_round().await;
+    assert!(
+        bench.marks("$alice").await.is_empty(),
+        "not taken yet: no mark"
+    );
+    bench.mail_server_takes("$alice").await;
+    bench.outbox_round().await;
+    assert_eq!(bench.marks("$alice").await, ["📤"]);
+    bench.list_copy_of("$alice").await;
+    bench.outbox_round().await;
+    assert_eq!(bench.marks("$alice").await, ["✅"]);
+    bench.long_ago("$alice");
+    bench.confirmation_round().await;
+    bench.outbox_round().await;
+    assert_eq!(bench.marks("$alice").await, ["✅"]);
+    assert_eq!(
+        bench.messages().await,
+        Vec::<Value>::new(),
+        "no message at all"
+    );
+    let kinds: Vec<_> = bench
+        .sent()
+        .await
+        .into_iter()
+        .map(|(kind, _)| kind)
+        .collect();
+    assert_eq!(kinds, ["m.reaction", "m.room.redaction", "m.reaction"]);
+}
+
+#[tokio::test]
+async fn unconfirmed_her_message_shows_the_warning_and_the_notice_is_in_its_thread_then_confirmed()
+{
+    let bench = email_bot(true).await;
+    bench.alice_writes("$alice", "Hello list").await;
+    bench.mail_server_takes("$alice").await;
+    bench.outbox_round().await;
+    assert_eq!(bench.marks("$alice").await, ["📤"]);
+    bench.long_ago("$alice");
+    bench.confirmation_round().await;
+    bench.outbox_round().await;
+    bench.confirmation_round().await;
+    bench.outbox_round().await;
+    assert_eq!(bench.marks("$alice").await, ["⚠️"]);
+    assert_eq!(
+        bench.messages().await,
+        [notice_in_thread("$alice", "$alice")],
+        "one notice, in the thread of her message, answering it"
+    );
+    // the copy comes after all
+    bench.list_copy_of("$alice").await;
+    bench.outbox_round().await;
+    assert_eq!(bench.marks("$alice").await, ["✅"]);
+    assert_eq!(bench.messages().await.len(), 1, "no second message");
+}
+
+#[tokio::test]
+async fn an_answer_in_an_emails_thread_gets_the_notice_in_that_thread() {
+    let bench = email_bot(true).await;
+    bench.posted_email("$post", "m1@example.org");
+    bench
+        .alice_answers("$alice", "I bring a rake", Some("$post"))
+        .await;
+    bench.mail_server_takes("$alice").await;
+    bench.long_ago("$alice");
+    bench.confirmation_round().await;
+    bench.outbox_round().await;
+    assert_eq!(bench.marks("$alice").await, ["⚠️"]);
+    assert_eq!(
+        bench.messages().await,
+        [notice_in_thread("$alice", "$post")]
+    );
+}
+
+#[tokio::test]
+async fn a_restart_between_taken_and_confirmed_leaves_only_the_confirmation() {
+    testing::quick_retries();
+    let mut bench = email_bot(true).await;
+    bench.alice_writes("$alice", "Hello list").await;
+    bench.mail_server_takes("$alice").await;
+    bench.outbox_round().await;
+    assert_eq!(bench.marks("$alice").await, ["📤"]);
+    // the copy comes, the homeserver is away for the change, the bot restarts
+    bench.list_copy_of("$alice").await;
+    bench.away.set(true);
+    bench.outbox_round().await;
+    bench.away.set(false);
+    assert_eq!(bench.marks("$alice").await, ["📤"], "not changed yet");
+    bench.restart();
+    bench.due_now();
+    bench.outbox_round().await;
+    assert_eq!(bench.marks("$alice").await, ["✅"], "not 📤 and ✅ at once");
+    bench.restart();
+    bench.due_now();
+    bench.outbox_round().await;
+    let taken: Vec<_> = bench
+        .server
+        .sent()
+        .await
+        .into_iter()
+        .filter(|sent| sent.event_type != "m.room.message")
+        .map(|sent| sent.key().or(sent.redacts()).unwrap_or_default().to_owned())
+        .collect();
+    // tries the away server refused are listed too: it took one 📤, one redaction, one ✅
+    assert_eq!(
+        taken.iter().filter(|k| *k == "✅").count(),
+        1,
+        "once: {taken:?}"
+    );
+    assert_eq!(bench.marks("$alice").await, ["✅"]);
+}
+
+#[tokio::test]
+async fn a_change_while_the_homeserver_is_away_comes_once_it_is_back() {
+    testing::quick_retries();
+    let mut bench = email_bot(true).await;
+    bench.alice_writes("$alice", "Hello list").await;
+    bench.mail_server_takes("$alice").await;
+    bench.away.set(true);
+    bench.outbox_round().await;
+    bench.away.set(false);
+    assert!(bench.marks("$alice").await.is_empty());
+    bench.outbox_round().await;
+    assert!(
+        bench.marks("$alice").await.is_empty(),
+        "waits for its pause"
+    );
+    bench.restart();
+    bench.due_now();
+    bench.outbox_round().await;
+    assert_eq!(bench.marks("$alice").await, ["📤"]);
+    // the warning and the notice while it is away again
+    bench.long_ago("$alice");
+    bench.confirmation_round().await;
+    bench.away.set(true);
+    bench.outbox_round().await;
+    bench.away.set(false);
+    assert_eq!(bench.messages().await, Vec::<Value>::new());
+    bench.due_now();
+    bench.outbox_round().await;
+    bench.due_now();
+    bench.outbox_round().await;
+    assert_eq!(bench.marks("$alice").await, ["⚠️"]);
+    // the notice waited behind its mark, in the room's order: one, in the thread
+    assert_eq!(
+        bench.messages().await,
+        [notice_in_thread("$alice", "$alice")]
+    );
+}
+
+#[tokio::test]
+async fn a_message_she_took_away_gets_no_mark_and_no_notice() {
+    let bench = email_bot(true).await;
+    bench.alice_writes("$alice", "Hello list").await;
+    bench.alice_deletes("$alice").await;
+    bench.mail_server_takes("$alice").await;
+    bench.outbox_round().await;
+    bench.long_ago("$alice");
+    bench.confirmation_round().await;
+    bench.outbox_round().await;
+    bench.list_copy_of("$alice").await;
+    bench.outbox_round().await;
+    assert_eq!(bench.sent().await, [], "nothing on or about it");
+    let open: i64 = bench
+        .db
+        .with(|c| {
+            Ok(c.query_row(
+                "SELECT count(*) FROM mxbot_outbox WHERE state IN ('pending', 'sending')",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(open, 0, "nothing left to try");
 }

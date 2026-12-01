@@ -26,6 +26,8 @@ pub struct ReplyState {
     pub db: Db,
     /// The rooms whose messages may go out (the pipeline's room check).
     pub allowed_rooms: RoomAllowList,
+    /// Woken when a reply's delivery status changed (its mark waits there).
+    pub outbox: crate::posts::Outbox,
 }
 
 /// Bridge a room message to email if it is an authorized reply. The pipeline let it through:
@@ -387,6 +389,7 @@ async fn deliver(state: ReplyState, event_id: String, smtp_reply: SmtpReply) {
                 warn!(event_id = event_id, error = %e, "Failed to mark route SMTP_ACCEPTED (will retry as PENDING)");
             } else {
                 debug!(event_id = event_id, "Route state: SMTP_ACCEPTED");
+                state.outbox.wake();
             }
         }
         Err(e) => {
@@ -540,6 +543,7 @@ mod tests {
             }
         });
         let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(dir.path().join("email-bot.sqlite3")).unwrap();
         let state = ReplyState {
             allowed_repliers: Default::default(),
             smtp_config: SmtpConfig {
@@ -551,10 +555,12 @@ mod tests {
                 require_smtps: false,
                 allow_new_threads_from_matrix: true,
                 list_confirmation_timeout_secs: None,
+                delivery_status_on_message: true,
             },
             smtp_password: "unused".to_owned(),
-            db: Db::open(dir.path().join("email-bot.sqlite3")).unwrap(),
+            db: db.clone(),
             allowed_rooms: Default::default(),
+            outbox: crate::posts::outbox(&db),
         };
         let reply = SmtpReply::new_thread(
             "Someone".to_owned(),

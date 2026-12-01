@@ -15,6 +15,7 @@ use tracing::{debug, error, info, warn};
 
 mod config;
 mod db;
+mod delivery_status;
 #[cfg(test)]
 mod delivery_tests;
 mod email;
@@ -105,7 +106,14 @@ async fn main() -> Result<()> {
 
     let db_path = store_path.join("email-bot.sqlite3");
     info!(db_path = %db_path.display(), "Opening SQLite database");
-    let db = Db::open(&db_path).context("Opening SQLite database")?;
+    let db = Db::open(&db_path)
+        .context("Opening SQLite database")?
+        .delivery_status_on_message(
+            config
+                .smtp
+                .as_ref()
+                .is_some_and(|smtp| smtp.delivery_status_on_message),
+        );
     info!(db_path = %db_path.display(), "Database opened (WAL mode, migrations applied)");
 
     // Print startup diagnostics before touching Matrix
@@ -138,6 +146,11 @@ async fn main() -> Result<()> {
         .and_then(|smtp| smtp.list_confirmation_timeout_secs)
         .map(|seconds| seconds.max(300));
 
+    // Emails, delivery statuses and notices on their way into the rooms, kept across a
+    // restart; one a stop interrupted while it was being sent goes again with its transaction
+    // ID. Read (reconciled) before its loop starts, below.
+    let outbox = posts::outbox(&db);
+
     let mut reply_state = None;
     if let Some(smtp_config) = config.smtp {
         match secrets.smtp_password {
@@ -156,6 +169,7 @@ async fn main() -> Result<()> {
                     list_address = %smtp_config.list_address,
                     allow_new_threads_from_matrix = smtp_config.allow_new_threads_from_matrix,
                     list_confirmation_timeout_secs = ?list_confirmation_timeout_secs,
+                    delivery_status_on_message = smtp_config.delivery_status_on_message,
                     allowed_replier_count = allowed_repliers.len(),
                     "Matrix→Email reply bridging: enabled"
                 );
@@ -170,6 +184,7 @@ async fn main() -> Result<()> {
                     smtp_password: smtp_password.clone(),
                     db: db.clone(),
                     allowed_rooms: config.security.common.allowed_rooms.clone(),
+                    outbox: outbox.clone(),
                 });
             }
             None => {
@@ -247,9 +262,6 @@ async fn main() -> Result<()> {
         imap_sync::imap_loop(imap_config, imap_password, tx, db_imap, alive)
     });
 
-    // Emails and delivery notices on their way into the rooms, kept across a restart; one a
-    // stop interrupted while it was being sent goes again with its transaction ID.
-    let outbox = posts::outbox(&db);
     outbox.reconcile().await.context("Reading the outbox")?;
 
     let db_sender = db.clone();
@@ -292,10 +304,11 @@ async fn main() -> Result<()> {
         if let (Some(smtp_cfg), Some(smtp_pw)) = (smtp_config_opt, secrets.smtp_password.clone()) {
             info!("Spawning SMTP retry worker");
             let db_smtp_retry = db.clone();
+            let outbox_smtp_retry = outbox.clone();
             Some(supervise_ticking(
                 "smtp retry",
                 Duration::from_secs(45 * 60),
-                |alive| smtp_retry_loop(db_smtp_retry, smtp_cfg, smtp_pw, alive),
+                |alive| smtp_retry_loop(db_smtp_retry, outbox_smtp_retry, smtp_cfg, smtp_pw, alive),
             ))
         } else {
             debug!("SMTP retry worker not started (no SMTP config or SMTP_PASSWORD)");
@@ -612,7 +625,8 @@ fn report_queue(name: &str, stats: Result<(u64, Option<i64>)>) {
 /// or for a room).
 const OUTBOX_CHECK: Duration = Duration::from_secs(30);
 
-/// Posts what the outbox holds (emails and delivery notices), for as long as the bot runs:
+/// Posts what the outbox holds (emails, delivery statuses and notices), for as long as the bot
+/// runs:
 /// whenever an email was kept, at least every [`OUTBOX_CHECK`].
 async fn outbox_loop(
     bot: Bot,
@@ -665,16 +679,20 @@ fn outbox_round(done: &posts::Done) -> Round {
     if let Some(reason) = &done.waiting {
         round = round.and(Round::Failed(format!("posting a mail: {reason}")));
     }
-    if let Some((_, reason)) = done.gave_up.first() {
-        round = round.and(Round::GaveUp(format!(
-            "a mail not posted, given up: {reason}"
-        )));
+    if let Some((key, reason)) = done.gave_up.first() {
+        let what = if delivery_status::is_mark(key) {
+            "a delivery status not shown"
+        } else {
+            "a mail not posted"
+        };
+        round = round.and(Round::GaveUp(format!("{what}, given up: {reason}")));
     }
     round
 }
 
 async fn smtp_retry_loop(
     db: Db,
+    outbox: posts::Outbox,
     smtp_config: config::SmtpConfig,
     smtp_password: String,
     alive: Alive,
@@ -753,6 +771,8 @@ async fn smtp_retry_loop(
                     db.mark_route_smtp_accepted(&item.matrix_event_id)
                         .await
                         .ok();
+                    // its delivery status, when shown on the message
+                    outbox.wake();
                     round = round.and(Round::Ok);
                 }
                 Err(e) => {

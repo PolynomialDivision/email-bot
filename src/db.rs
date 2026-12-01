@@ -1,7 +1,9 @@
 use anyhow::{Context, Result};
-use mxbot_common::{format::Message, outbox::sqlite as outbox};
+use mxbot_common::{format::Message, matrix_sdk::ruma::OwnedRoomId, outbox::sqlite as outbox};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::path::Path;
+
+use crate::delivery_status::{self, State};
 
 pub struct RouteRecord {
     pub email_message_id: String,
@@ -42,6 +44,10 @@ pub fn notice_key(matrix_event_id: &str) -> String {
 #[derive(Clone)]
 pub struct Db {
     inner: mxbot_common::sqlite::Db,
+    /// A change of a reply's delivery status queues its mark on the reply's message, and the
+    /// notice of an unconfirmed delivery goes into that message's thread
+    /// ([`crate::delivery_status`]); off: neither, the notice loose in the room.
+    status_on_message: bool,
 }
 
 impl Db {
@@ -55,7 +61,15 @@ impl Db {
         )?;
         Ok(Self {
             inner: mxbot_common::sqlite::Db::from_connection(conn),
+            status_on_message: false,
         })
+    }
+
+    /// Show the delivery status of replies on their messages (`[smtp]
+    /// delivery_status_on_message`; off when not set here).
+    pub fn delivery_status_on_message(mut self, on: bool) -> Self {
+        self.status_on_message = on;
+        self
     }
 
     /// The database as `mxbot_common` takes it (the outbox's store).
@@ -379,21 +393,56 @@ impl Db {
             .context("store_matrix_reply_pending")
     }
 
+    /// The mail server took the reply `matrix_event_id`'s mail; with the status on the message,
+    /// its 📤 queued in the same transaction.
     pub async fn mark_route_smtp_accepted(&self, matrix_event_id: &str) -> Result<()> {
         let matrix_event_id = matrix_event_id.to_owned();
         let now = chrono::Utc::now().timestamp();
+        let on = self.status_on_message;
         self.inner
             .run(move |conn| {
-                conn.execute(
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let room: Option<Option<String>> = tx
+                    .query_row(
+                        "SELECT room_id FROM message_routes \
+                         WHERE matrix_event_id = ?1 AND smtp_status IN ('pending', 'failed', 'sent')",
+                        [&matrix_event_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                tx.execute(
                     "UPDATE message_routes \
                      SET smtp_status = 'smtp_accepted', smtp_accepted_at = ?1, smtp_next_retry_at = NULL \
                      WHERE matrix_event_id = ?2 AND smtp_status IN ('pending', 'failed', 'sent')",
                     params![now, matrix_event_id],
                 )?;
+                if on {
+                    queue_mark(&tx, &matrix_event_id, room.flatten(), State::Accepted)?;
+                }
+                tx.commit()?;
                 Ok::<(), anyhow::Error>(())
-                })
+            })
             .await
             .context("mark_route_smtp_accepted")
+    }
+
+    /// The delivery status of the reply `matrix_event_id` (`smtp_status`), if it is one.
+    pub async fn reply_status(&self, matrix_event_id: &str) -> Result<Option<String>> {
+        let matrix_event_id = matrix_event_id.to_owned();
+        self.inner
+            .run(move |conn| {
+                Ok(conn
+                    .query_row(
+                        "SELECT smtp_status FROM message_routes \
+                         WHERE matrix_event_id = ?1 AND origin = 'matrix'",
+                        [matrix_event_id],
+                        |row| row.get::<_, Option<String>>(0),
+                    )
+                    .optional()?
+                    .flatten())
+            })
+            .await
+            .context("reply_status")
     }
 
     /// Confirm a mailing-list echo by exact Message-ID, falling back to the
@@ -409,12 +458,13 @@ impl Db {
             .filter(|id| !id.is_empty())
             .map(str::to_owned);
         let now = chrono::Utc::now().timestamp();
+        let on = self.status_on_message;
         self.inner
             .run(move |conn| {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 let matched = tx
                     .query_row(
-                        "SELECT matrix_event_id, smtp_status \
+                        "SELECT matrix_event_id, smtp_status, room_id \
                          FROM message_routes \
                          WHERE origin = 'matrix' \
                            AND (email_message_id = ?1 OR (?2 IS NOT NULL AND matrix_event_id = ?2)) \
@@ -422,14 +472,17 @@ impl Db {
                          LIMIT 1",
                         params![email_message_id, matrix_event_id],
                         |row| {
-                            Ok(ConfirmationMatch {
-                                matrix_event_id: row.get(0)?,
-                                previous_status: row.get(1)?,
-                            })
+                            Ok((
+                                ConfirmationMatch {
+                                    matrix_event_id: row.get(0)?,
+                                    previous_status: row.get(1)?,
+                                },
+                                row.get::<_, Option<String>>(2)?,
+                            ))
                         },
                     )
                     .optional()?;
-                if let Some(ref matched) = matched {
+                if let Some((ref matched, ref room)) = matched {
                     tx.execute(
                         "UPDATE message_routes \
                          SET smtp_status = 'list_confirmed', list_confirmed_at = ?1, \
@@ -438,7 +491,11 @@ impl Db {
                         params![now, matched.matrix_event_id],
                     )?;
                     outbox::cancel(&tx, &notice_key(&matched.matrix_event_id))?;
+                    if on {
+                        queue_mark(&tx, &matched.matrix_event_id, room.clone(), State::Confirmed)?;
+                    }
                 }
+                let matched = matched.map(|(matched, _)| matched);
                 tx.commit()?;
                 Ok(matched)
             })
@@ -457,6 +514,8 @@ impl Db {
     ) -> Result<(usize, Vec<String>)> {
         let now = chrono::Utc::now().timestamp();
         let cutoff = now - timeout_secs;
+        let on = self.status_on_message;
+        let minutes = (timeout_secs.max(0) as u64).div_ceil(60);
         self.inner
             .run(move |conn| {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -481,11 +540,22 @@ impl Db {
                 for (event_id, room_id, claimed_before) in candidates {
                     match mxbot_common::matrix_sdk::ruma::OwnedRoomId::try_from(room_id) {
                         Ok(room) => {
-                            let mut row = mxbot_common::outbox::Outgoing::new(
-                                notice_key(&event_id),
-                                &room,
-                                &notice(&event_id),
-                            );
+                            let mut row = if on {
+                                // its mark first, then the notice in its thread
+                                queue_mark(
+                                    &tx,
+                                    &event_id,
+                                    Some(room.to_string()),
+                                    State::Unconfirmed,
+                                )?;
+                                delivery_status::notice_row(&event_id, &room, minutes)
+                            } else {
+                                mxbot_common::outbox::Outgoing::new(
+                                    notice_key(&event_id),
+                                    &room,
+                                    &notice(&event_id),
+                                )
+                            };
                             if claimed_before {
                                 // claimed by an older image, which may have posted it before
                                 // it stopped: the transaction ID it posted with
@@ -627,6 +697,24 @@ impl Db {
             .await
             .context("cleanup_old_threads")
     }
+}
+
+/// Queue the mark of `state` on the reply `matrix_event_id` in `room` (its route's room, if it
+/// has a valid one; a route from before rooms were kept has none: no mark).
+fn queue_mark(
+    tx: &Connection,
+    matrix_event_id: &str,
+    room: Option<String>,
+    state: State,
+) -> Result<()> {
+    let Some(room) = room.and_then(|room| OwnedRoomId::try_from(room).ok()) else {
+        return Ok(());
+    };
+    outbox::enqueue(
+        tx,
+        &delivery_status::mark_row(matrix_event_id, &room, state),
+    )?;
+    Ok(())
 }
 
 /// [`Db::store_thread`] with `conn`.

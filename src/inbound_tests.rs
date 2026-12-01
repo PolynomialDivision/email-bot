@@ -71,6 +71,7 @@ async fn email_bot() -> Bench {
             room(LIST).to_owned(),
             room(ADMIN_DM).to_owned(),
         ])),
+        outbox: crate::posts::outbox(&db),
     };
     let inbound = crate::inbound(&bot, Some(state)).start().await.unwrap();
     Bench {

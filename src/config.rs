@@ -133,10 +133,21 @@ pub struct SmtpConfig {
     /// If set, notify the Matrix room when no mailing-list copy has returned
     /// within this many seconds. Missing confirmation never triggers a resend.
     pub list_confirmation_timeout_secs: Option<u64>,
+    /// The delivery status shows on the message a mail was written from, as the bot's one
+    /// reaction on it (📤 the mail server took it, ✅ the list's copy came back, ⚠️ it did not
+    /// within `list_confirmation_timeout_secs`), and the notice of an unconfirmed delivery is an
+    /// answer in that message's thread. false: no reactions, the notice loose in the room (as
+    /// before).
+    #[serde(default = "default_true")]
+    pub delivery_status_on_message: bool,
 }
 
 fn default_smtp_port() -> u16 {
     587
+}
+
+fn default_true() -> bool {
+    true
 }
 
 pub struct Secrets {
@@ -186,6 +197,17 @@ mod tests {
         assert_eq!(smtp.list_confirmation_timeout_secs, Some(3600));
         assert_eq!(config.limits.effective_max_body_bytes(), 512 * 1024);
         assert!(parse_allowed_repliers(&config.security).unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_delivery_status_is_on_the_message_unless_switched_off() {
+        let config: Config = toml::from_str(HOUSE_INFRA).unwrap();
+        assert!(config.smtp.unwrap().delivery_status_on_message);
+        let config: Config = toml::from_str(
+            &HOUSE_INFRA.replace("[smtp]\n", "[smtp]\ndelivery_status_on_message = false\n"),
+        )
+        .unwrap();
+        assert!(!config.smtp.unwrap().delivery_status_on_message);
     }
 
     #[test]

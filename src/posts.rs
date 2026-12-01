@@ -18,6 +18,9 @@
 //! ([`mxbot_common::ledger::sqlite::sent_in`], also the rows keyed `{email}:{room}:{part}` before
 //! the ledger). The thread mapping (`thread_map`) is kept for the emails posted before the outbox
 //! kept them, and for threads started from Matrix.
+//!
+//! The same outbox carries the delivery status of replies written from the chat and the
+//! notices of unconfirmed deliveries ([`crate::delivery_status`]).
 
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
@@ -44,6 +47,7 @@ use tracing::{error, info, warn};
 use crate::{
     config::LimitsConfig,
     db::{self, Db},
+    delivery_status,
     email::ParsedEmail,
     format::{fit_to_event, format_email, MAX_EVENT_CONTENT_BYTES},
     matrix_post::{file_of, post_message, post_transaction_base, transaction_id},
@@ -279,6 +283,13 @@ pub struct EmailSender {
 
 impl Sender for EmailSender {
     async fn send(&self, room: &Room, row: &Row, retry: Retry) -> Sent {
+        // a reply's delivery status on its message, and the notice in its thread
+        if delivery_status::is_mark(&row.key) {
+            return delivery_status::show(&self.db, room, row, retry).await;
+        }
+        if row.meta["notice"].is_string() {
+            return delivery_status::post_notice(room, row, retry).await;
+        }
         let (Some(key), Some(part)) = (row.meta["email"].as_str(), row.meta["part"].as_str())
         else {
             return Sent::Failed("an outbox row without its email".to_owned());
@@ -413,7 +424,11 @@ pub async fn after_round(db: &Db, outbox: &Outbox, round: outbox::Round) -> Resu
     }
     for row in &round.failed {
         let reason = row.last_error.clone().unwrap_or_default();
-        error!(key = %row.key, room_id = %row.room, attempts = row.attempts, "Email not posted, given up: {reason}");
+        if delivery_status::is_mark(&row.key) {
+            error!(key = %row.key, room_id = %row.room, attempts = row.attempts, "Delivery status not shown, given up: {reason}");
+        } else {
+            error!(key = %row.key, room_id = %row.room, attempts = row.attempts, "Email not posted, given up: {reason}");
+        }
         gave_up.push((row.key.clone(), reason));
     }
     for group in groups {
@@ -429,7 +444,7 @@ pub async fn after_round(db: &Db, outbox: &Outbox, round: outbox::Round) -> Resu
         }
     }
     Ok(Done {
-        sent: round.sent.len(),
+        sent: round.sent.len() + round.delivered.len(),
         gave_up,
         waiting: round.error,
     })
