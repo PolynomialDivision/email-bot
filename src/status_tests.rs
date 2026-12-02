@@ -883,6 +883,11 @@ impl tracing::Subscriber for LogLines {
 async fn the_log_has_no_subject_and_no_text_of_a_mail_sent_or_received() {
     let lines = LogLines::default();
     let _logging = tracing::subscriber::set_default(lines.clone());
+    // While one subscriber is registered, tracing asks the default of the thread that reaches a
+    // log line first, another test's (none), and keeps "nobody listens" for good; with two it
+    // asks the registered ones.
+    let _second = tracing::Dispatch::new(LogLines::default());
+    tracing::callsite::rebuild_interest_cache();
     let bench = email_bot(true).await;
     // a new thread from the chat: its first line is the mail's subject
     bench
