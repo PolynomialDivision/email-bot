@@ -56,7 +56,7 @@ fn install_panic_hook() {
         tracing::error!(
             panic.location = %location,
             panic.message = %message,
-            "PANIC: the bot ends (panic = \"abort\") and Docker restarts it. Set RUST_BACKTRACE=1 for stack trace"
+            "PANIC: its task ends (a supervised loop ends the bot and Docker restarts it). Set RUST_BACKTRACE=1 for stack trace"
         );
     }));
 }
