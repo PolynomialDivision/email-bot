@@ -24,6 +24,42 @@ pub enum Handled {
     Again,
 }
 
+/// How long each step of a new connection may take: TCP, the TLS handshake, the login.
+const CONNECT_WITHIN: Duration = Duration::from_secs(60);
+/// How long the server may take to answer one command (a search, one message's body). A
+/// connection the server or a NAT dropped without a word answers none: without a limit the
+/// loop waited for it for good, and only the health check noticed.
+const ANSWER_WITHIN: Duration = Duration::from_secs(5 * 60);
+
+/// A step of the IMAP session got no answer in its time ([`within`]): the session is of no
+/// use any more.
+#[derive(Debug)]
+struct NoAnswer;
+
+impl std::fmt::Display for NoAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("no answer from the IMAP server")
+    }
+}
+
+impl std::error::Error for NoAnswer {}
+
+/// `step`, given up after `limit` with [`NoAnswer`] (`what` names it): [`imap_loop`] connects
+/// anew then.
+async fn within<T>(
+    limit: Duration,
+    what: &str,
+    step: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    match tokio::time::timeout(limit, step).await {
+        Ok(result) => result,
+        Err(_) => Err(anyhow::Error::new(NoAnswer).context(format!(
+            "IMAP: {what} got no answer within {} s",
+            limit.as_secs()
+        ))),
+    }
+}
+
 /// A fetched email on its way to the send loop, with the channel for its outcome.
 pub struct Fetched {
     pub raw: RawEmail,
@@ -91,9 +127,12 @@ async fn connect_and_sync(
     // TCP connect
     debug!(addr = %addr, "IMAP: opening TCP connection");
     let t_tcp = Instant::now();
-    let tcp = TcpStream::connect(&addr)
-        .await
-        .with_context(|| format!("IMAP TCP connect to {} failed", addr))?;
+    let tcp = within(CONNECT_WITHIN, "the TCP connect", async {
+        TcpStream::connect(&addr)
+            .await
+            .with_context(|| format!("IMAP TCP connect to {} failed", addr))
+    })
+    .await?;
     info!(
         addr = %addr,
         elapsed_ms = t_tcp.elapsed().as_millis(),
@@ -110,15 +149,18 @@ async fn connect_and_sync(
     let tls_connector =
         NativeTlsConnector::new().context("IMAP: failed to create native TLS connector")?;
     let tls_connector = TlsConnector::from(tls_connector);
-    let tls_stream = tls_connector
-        .connect(&config.host, tcp)
-        .await
-        .with_context(|| {
-            format!(
-                "IMAP TLS handshake failed with {}: check server certificate and hostname",
-                config.host
-            )
-        })?;
+    let tls_stream = within(CONNECT_WITHIN, "the TLS handshake", async {
+        tls_connector
+            .connect(&config.host, tcp)
+            .await
+            .with_context(|| {
+                format!(
+                    "IMAP TLS handshake failed with {}: check server certificate and hostname",
+                    config.host
+                )
+            })
+    })
+    .await?;
     info!(
         host = %config.host,
         tls_mode = "IMAPS (implicit TLS)",
@@ -134,17 +176,20 @@ async fn connect_and_sync(
         "IMAP: authenticating (LOGIN)"
     );
     let t_login = Instant::now();
-    let mut session = client
-        .login(&config.username, password)
-        .await
-        .map_err(|(e, _)| {
-            // The server's answer stays the error's source: `health_reason` shows only its
-            // short NO/BAD text.
-            anyhow::Error::new(e).context(format!(
-                "IMAP LOGIN failed for user '{}' on {} (check IMAP username and IMAP_PASSWORD)",
-                config.username, config.host
-            ))
-        })?;
+    let mut session = within(CONNECT_WITHIN, "the login", async {
+        client
+            .login(&config.username, password)
+            .await
+            .map_err(|(e, _)| {
+                // The server's answer stays the error's source: `health_reason` shows only its
+                // short NO/BAD text.
+                anyhow::Error::new(e).context(format!(
+                    "IMAP LOGIN failed for user '{}' on {} (check IMAP username and IMAP_PASSWORD)",
+                    config.username, config.host
+                ))
+            })
+    })
+    .await?;
     info!(
         username = %config.username,
         host = %config.host,
@@ -203,10 +248,13 @@ async fn sync_once(
 
     debug!(mailbox = %mailbox, "IMAP: SELECT mailbox");
     let t_select = Instant::now();
-    let mailbox_status = session
-        .select(mailbox)
-        .await
-        .with_context(|| format!("IMAP SELECT {} failed", mailbox))?;
+    let mailbox_status = within(ANSWER_WITHIN, "SELECT", async {
+        session
+            .select(mailbox)
+            .await
+            .with_context(|| format!("IMAP SELECT {} failed", mailbox))
+    })
+    .await?;
     info!(
         mailbox = %mailbox,
         exists = mailbox_status.exists,
@@ -216,20 +264,41 @@ async fn sync_once(
         "IMAP: mailbox selected"
     );
 
-    let last_uid = db
-        .get_last_uid(mailbox)
+    let position = db
+        .mailbox_position(mailbox, mailbox_status.uid_validity)
         .await
-        .context("IMAP: get_last_uid from DB failed")?;
-    debug!(mailbox = %mailbox, last_uid = last_uid, "IMAP: last seen UID from DB");
+        .context("IMAP: reading the position in the mailbox from the DB failed")?;
+    if let (true, Some(uid_validity)) = (position.made_anew, mailbox_status.uid_validity) {
+        // Whatever [imap] skip_initial_history says: what is in the mailbox now was posted
+        // under its old numbers, and posting it again would flood the room. A mail that came
+        // in since the last cycle is among it and is not posted; the warning says so.
+        let all_uids = within(ANSWER_WITHIN, "UID SEARCH ALL", fetch_all_uids(session)).await?;
+        db.start_mailbox_over(mailbox, uid_validity, &all_uids)
+            .await
+            .context("IMAP: starting over in a mailbox made anew failed")?;
+        warn!(
+            mailbox = %mailbox,
+            uid_validity = uid_validity,
+            messages = all_uids.len(),
+            "IMAP: the server made this mailbox anew (another UIDVALIDITY): the numbers the bot \
+             kept are void. The messages in it now count as seen, mail from now on is posted"
+        );
+        return Ok(None);
+    }
+    debug!(mailbox = %mailbox, last_uid = ?position.last_uid, "IMAP: last seen UID from DB");
+    // never read is not the same as read and empty: with nothing in the mailbox on the first
+    // run, the first mails to arrive were taken for its old ones and skipped
+    let first_run = position.last_uid.is_none();
+    let last_uid = position.last_uid.unwrap_or(0);
 
-    let uids_to_fetch: Vec<u32> = if last_uid == 0 {
+    let uids_to_fetch: Vec<u32> = if first_run {
         if config.effective_skip_initial_history() {
             info!(
                 mailbox = %mailbox,
                 "IMAP: first run, skip_initial_history=true, marking all existing messages as seen without fetching"
             );
             let t = Instant::now();
-            let all_uids = fetch_all_uids(session).await?;
+            let all_uids = within(ANSWER_WITHIN, "UID SEARCH ALL", fetch_all_uids(session)).await?;
             info!(
                 mailbox = %mailbox,
                 uid_count = all_uids.len(),
@@ -252,6 +321,10 @@ async fn sync_once(
                     "IMAP: initial skip complete, marked all existing messages as seen"
                 );
             } else {
+                // the first run is over all the same: what arrives from now on is new
+                db.set_last_uid(mailbox, 0)
+                    .await
+                    .context("IMAP: set_last_uid for an empty mailbox failed")?;
                 info!(mailbox = %mailbox, "IMAP: mailbox empty on first run");
             }
             return Ok(None);
@@ -263,7 +336,7 @@ async fn sync_once(
                 "IMAP: first run, skip_initial_history=false, fetching last {} messages", limit
             );
             let t = Instant::now();
-            let all_uids = fetch_all_uids(session).await?;
+            let all_uids = within(ANSWER_WITHIN, "UID SEARCH ALL", fetch_all_uids(session)).await?;
             info!(
                 mailbox = %mailbox,
                 total_uids = all_uids.len(),
@@ -285,7 +358,12 @@ async fn sync_once(
             "IMAP: UID SEARCH for new messages since {}", since
         );
         let t = Instant::now();
-        let uids = fetch_uids_since(session, last_uid).await?;
+        let uids = within(
+            ANSWER_WITHIN,
+            "UID SEARCH",
+            fetch_uids_since(session, last_uid),
+        )
+        .await?;
         debug!(
             mailbox = %mailbox,
             new_uid_count = uids.len(),
@@ -327,7 +405,7 @@ async fn sync_once(
 
         debug!(uid = uid, mailbox = %mailbox, "IMAP: fetching RFC822 body");
         let t_fetch = Instant::now();
-        match fetch_raw_email(session, uid).await {
+        match within(ANSWER_WITHIN, "UID FETCH", fetch_raw_email(session, uid)).await {
             Ok(Some(raw_bytes)) => {
                 let byte_count = raw_bytes.len();
                 info!(
@@ -366,6 +444,8 @@ async fn sync_once(
                     "IMAP: UID not found in fetch response (message may have been expunged)"
                 );
             }
+            // no answer at all: this session answers nothing more, a new one fetches it
+            Err(e) if e.is::<NoAnswer>() => return Err(e),
             Err(e) => {
                 warn!(
                     uid = uid,
@@ -554,9 +634,12 @@ async fn fetch_raw_email(
 
 #[cfg(test)]
 mod tests {
-    use super::{hand_over, health_reason, record_handled, Fetched, Handled, UidCursor};
-    use crate::db::Db;
+    use super::{
+        hand_over, health_reason, record_handled, within, Fetched, Handled, NoAnswer, UidCursor,
+    };
+    use crate::db::{Db, MailboxPosition};
     use crate::email::RawEmail;
+    use std::time::Duration;
     use tokio::sync::mpsc;
 
     fn raw(uid: u32) -> RawEmail {
@@ -578,6 +661,104 @@ mod tests {
             }
         });
         tx
+    }
+
+    /// A connection the server dropped without a word: the step is given up, as the error
+    /// that makes the loop connect anew, and a step that answers in time is not touched.
+    #[tokio::test(start_paused = true)]
+    async fn a_step_the_server_never_answers_is_given_up() {
+        let limit = Duration::from_secs(300);
+        let silent = within(
+            limit,
+            "UID SEARCH",
+            std::future::pending::<anyhow::Result<()>>(),
+        );
+        let error = silent.await.unwrap_err();
+        assert!(error.is::<NoAnswer>());
+        assert_eq!(
+            health_reason(&error, "hunter2"),
+            "IMAP: UID SEARCH got no answer within 300 s"
+        );
+
+        let answered = within(limit, "UID SEARCH", async {
+            tokio::time::sleep(Duration::from_secs(299)).await;
+            Ok(7)
+        });
+        assert_eq!(answered.await.unwrap(), 7);
+        // the server's own refusal stays what it is
+        let refused = within(limit, "SELECT", async {
+            Err::<(), _>(anyhow::anyhow!("NO"))
+        });
+        assert!(!refused.await.unwrap_err().is::<NoAnswer>());
+    }
+
+    #[tokio::test]
+    async fn a_mailbox_never_read_is_not_one_that_was_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(dir.path().join("email-bot.sqlite3")).unwrap();
+        let at = |last_uid| MailboxPosition {
+            last_uid,
+            made_anew: false,
+        };
+        // the first run, on an empty mailbox: over once it is written down as read
+        assert_eq!(
+            db.mailbox_position("INBOX", Some(7)).await.unwrap(),
+            at(None)
+        );
+        db.set_last_uid("INBOX", 0).await.unwrap();
+        assert_eq!(
+            db.mailbox_position("INBOX", Some(7)).await.unwrap(),
+            at(Some(0)),
+            "the first mail to arrive (UID 1) is new, not history"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_mailbox_the_server_made_anew_is_started_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(dir.path().join("email-bot.sqlite3")).unwrap();
+        let at = |last_uid, made_anew| MailboxPosition {
+            last_uid,
+            made_anew,
+        };
+        // a database from before the bot kept the UIDVALIDITY: it is learned, nothing is lost
+        for mailbox in ["INBOX", "Lists/house"] {
+            db.mark_uid_seen(mailbox, 5000, None).await.unwrap();
+            db.set_last_uid(mailbox, 5000).await.unwrap();
+        }
+        let position = db.mailbox_position("INBOX", Some(7)).await.unwrap();
+        assert_eq!(position, at(Some(5000), false));
+        // a server that names none changes nothing
+        let position = db.mailbox_position("INBOX", None).await.unwrap();
+        assert_eq!(position, at(Some(5000), false));
+
+        // made anew: its mails count from 1 again, all below the 5000 the bot waited after.
+        // Said at every cycle until the bot has started over (a cycle cut off before that)
+        for _ in 0..2 {
+            let position = db.mailbox_position("INBOX", Some(8)).await.unwrap();
+            assert_eq!(position, at(Some(5000), true));
+            assert!(db.uid_seen("INBOX", 5000).await.unwrap());
+        }
+        db.start_mailbox_over("INBOX", 8, &[1, 2, 3]).await.unwrap();
+        let position = db.mailbox_position("INBOX", Some(8)).await.unwrap();
+        assert_eq!(position, at(Some(3), false), "mail from UID 4 on is new");
+        assert!(db.uid_seen("INBOX", 3).await.unwrap());
+        assert!(!db.uid_seen("INBOX", 5000).await.unwrap());
+        // the other mailbox keeps its place
+        assert!(db.uid_seen("Lists/house", 5000).await.unwrap());
+        assert_eq!(db.get_last_uid("Lists/house").await.unwrap(), 5000);
+
+        // made anew and empty: read, so the first mail to arrive is posted
+        assert!(
+            db.mailbox_position("INBOX", Some(9))
+                .await
+                .unwrap()
+                .made_anew
+        );
+        db.start_mailbox_over("INBOX", 9, &[]).await.unwrap();
+        let position = db.mailbox_position("INBOX", Some(9)).await.unwrap();
+        assert_eq!(position, at(Some(0), false));
+        assert!(!db.uid_seen("INBOX", 3).await.unwrap());
     }
 
     #[tokio::test]

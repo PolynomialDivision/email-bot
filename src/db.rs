@@ -107,6 +107,34 @@ impl Db {
     }
 }
 
+/// Where the bot is in a mailbox ([`Db::mailbox_position`]).
+#[derive(Debug, PartialEq, Eq)]
+pub struct MailboxPosition {
+    /// The last UID handled; `None`: the mailbox was never read (the first run). `Some(0)`:
+    /// read, and empty then.
+    pub last_uid: Option<u32>,
+    /// The server made the mailbox anew since the last read: `last_uid` is of the old one
+    /// and void ([`Db::start_mailbox_over`]).
+    pub made_anew: bool,
+}
+
+/// The value of `key` in the `meta` table.
+fn meta_value(conn: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
+    conn.query_row("SELECT value FROM meta WHERE key = ?1", [key], |row| {
+        row.get(0)
+    })
+    .optional()
+}
+
+fn set_meta(conn: &Connection, key: &str, value: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO meta (key, value) VALUES (?1, ?2) \
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![key, value],
+    )?;
+    Ok(())
+}
+
 /// Migration 0: the tables every database has had since before numbered migrations, written as
 /// the images before made them (SQLite keeps that text): on a database of those images it
 /// changes nothing, on an empty one it makes the same tables. Those images also added the
@@ -274,6 +302,9 @@ impl Db {
             .context("kept_thread_root")
     }
 
+    /// The last UID handled in `mailbox`, 0 before the first (the tests' reader; the bot
+    /// reads [`Self::mailbox_position`]).
+    #[cfg(test)]
     pub async fn get_last_uid(&self, mailbox: &str) -> Result<u32> {
         let key = format!("last_uid:{}", mailbox);
         self.inner
@@ -291,6 +322,70 @@ impl Db {
             })
             .await
             .context("get_last_uid")
+    }
+
+    /// Where the bot is in `mailbox`, whose UIDVALIDITY the server gives as `uid_validity`
+    /// now. One the bot did not know yet (a database from before it was kept) is learned.
+    /// Another one than remembered: the server made the mailbox anew, and nothing is changed
+    /// here; [`Self::start_mailbox_over`] does that, once the caller knows what is in it.
+    pub async fn mailbox_position(
+        &self,
+        mailbox: &str,
+        uid_validity: Option<u32>,
+    ) -> Result<MailboxPosition> {
+        let mailbox = mailbox.to_owned();
+        self.inner
+            .run(move |conn| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let known: Option<u32> =
+                    meta_value(&tx, &format!("uid_validity:{mailbox}"))?.and_then(|v| v.parse().ok());
+                if let (None, Some(now)) = (known, uid_validity) {
+                    set_meta(&tx, &format!("uid_validity:{mailbox}"), &now.to_string())?;
+                }
+                let last_uid =
+                    meta_value(&tx, &format!("last_uid:{mailbox}"))?.and_then(|v| v.parse().ok());
+                tx.commit()?;
+                Ok::<MailboxPosition, anyhow::Error>(MailboxPosition {
+                    last_uid,
+                    made_anew: matches!((known, uid_validity), (Some(known), Some(now)) if known != now),
+                })
+            })
+            .await
+            .context("mailbox_position")
+    }
+
+    /// The server made `mailbox` anew (its UIDVALIDITY is `uid_validity` now): the UIDs the bot
+    /// kept are void. The messages in it now (`uids`) count as seen, the last of them is where
+    /// the bot goes on, and the new UIDVALIDITY is remembered, all in one transaction: cut off
+    /// before it, the next cycle finds the mailbox made anew again.
+    pub async fn start_mailbox_over(
+        &self,
+        mailbox: &str,
+        uid_validity: u32,
+        uids: &[u32],
+    ) -> Result<()> {
+        let mailbox = mailbox.to_owned();
+        let uids = uids.to_vec();
+        let now = chrono::Utc::now().timestamp();
+        self.inner
+            .run(move |conn| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                tx.execute("DELETE FROM seen_emails WHERE mailbox = ?1", [&mailbox])?;
+                for uid in &uids {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO seen_emails (uid, mailbox, message_id, processed_at) \
+                         VALUES (?1, ?2, NULL, ?3)",
+                        params![uid, mailbox, now],
+                    )?;
+                }
+                let last_uid = uids.iter().max().copied().unwrap_or(0);
+                set_meta(&tx, &format!("last_uid:{mailbox}"), &last_uid.to_string())?;
+                set_meta(&tx, &format!("uid_validity:{mailbox}"), &uid_validity.to_string())?;
+                tx.commit()?;
+                Ok::<(), anyhow::Error>(())
+            })
+            .await
+            .context("start_mailbox_over")
     }
 
     pub async fn set_last_uid(&self, mailbox: &str, uid: u32) -> Result<()> {
