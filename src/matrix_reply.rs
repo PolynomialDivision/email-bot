@@ -21,6 +21,8 @@ use crate::smtp_send::{send_reply, SmtpReply};
 pub struct ReplyState {
     /// Empty = all room members may reply.
     pub allowed_repliers: HashSet<OwnedUserId>,
+    /// Never bridged, whoever may reply: the other bots (`[smtp] ignore_users`).
+    pub ignore_users: HashSet<OwnedUserId>,
     pub smtp_config: SmtpConfig,
     pub smtp_password: String,
     pub db: Db,
@@ -52,6 +54,11 @@ pub async fn handle_possible_reply(
         return;
     };
     let raw_body = text.body.clone();
+
+    if state.ignore_users.contains(&ev.sender) {
+        debug!(event_id = %event_id, sender = %sender, "Skip: sender is in ignore_users");
+        return;
+    }
 
     if !state.allowed_repliers.is_empty() && !state.allowed_repliers.contains(&ev.sender) {
         warn!(
@@ -544,6 +551,7 @@ mod tests {
         let db = Db::open(dir.path().join("email-bot.sqlite3")).unwrap();
         let state = ReplyState {
             allowed_repliers: Default::default(),
+            ignore_users: Default::default(),
             smtp_config: SmtpConfig {
                 host: "127.0.0.1".to_owned(),
                 port,
@@ -554,6 +562,7 @@ mod tests {
                 allow_new_threads_from_matrix: true,
                 list_confirmation_timeout_secs: None,
                 delivery_status_on_message: true,
+                ignore_users: Vec::new(),
             },
             smtp_password: "unused".to_owned(),
             db: db.clone(),

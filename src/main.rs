@@ -33,7 +33,7 @@ mod status_tests;
 #[cfg(test)]
 mod stored_db_tests;
 
-use config::{parse_allowed_repliers, Config, Secrets};
+use config::{parse_allowed_repliers, parse_ignore_users, Config, Secrets};
 use db::Db;
 use email::RawEmail;
 use imap_sync::{Fetched, Handled};
@@ -166,6 +166,7 @@ async fn main() -> Result<()> {
                     list_confirmation_timeout_secs = ?list_confirmation_timeout_secs,
                     delivery_status_on_message = smtp_config.delivery_status_on_message,
                     allowed_replier_count = allowed_repliers.len(),
+                    ignored_user_count = smtp_config.ignore_users.len(),
                     "Matrix→Email reply bridging: enabled"
                 );
                 if allowed_repliers.is_empty() {
@@ -173,8 +174,10 @@ async fn main() -> Result<()> {
                         "All room members may send email replies (no allowed_repliers restriction)"
                     );
                 }
+                let ignore_users = parse_ignore_users(&smtp_config)?;
                 reply_state = Some(matrix_reply::ReplyState {
                     allowed_repliers,
+                    ignore_users,
                     smtp_config,
                     smtp_password: smtp_password.clone(),
                     db: db.clone(),

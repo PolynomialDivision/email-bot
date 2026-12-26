@@ -20,6 +20,8 @@ const ADMIN_DM: &str = "!admin-dm:example.org";
 const ADMIN: &str = "@admin:example.org";
 const ALICE: &str = "@alice:example.org";
 const BOB: &str = "@bob:example.org";
+/// Another bot in the list's room: may reply as a member, and is in `ignore_users`.
+const OTHER_BOT: &str = "@translate-bot:example.org";
 
 struct Bench {
     server: Homeserver,
@@ -63,7 +65,9 @@ async fn email_bot() -> Bench {
         allowed_repliers: HashSet::from([
             UserId::parse(ALICE).unwrap(),
             UserId::parse(ADMIN).unwrap(),
+            UserId::parse(OTHER_BOT).unwrap(),
         ]),
+        ignore_users: HashSet::from([UserId::parse(OTHER_BOT).unwrap()]),
         smtp_config,
         smtp_password: "secret".to_owned(),
         db: db.clone(),
@@ -133,6 +137,16 @@ async fn which_messages_go_out_as_email_and_which_not() {
                     .text_msg("not allowed to")
                     .event_id(event_id!("$bob"))
                     .into_raw_sync(),
+                // another bot's text, on its own and in her mail's thread: never to the list
+                from(LIST, OTHER_BOT)
+                    .text_msg("Hallo zusammen")
+                    .event_id(event_id!("$bot"))
+                    .into_raw_sync(),
+                from(LIST, OTHER_BOT)
+                    .text_msg("Hallo zusammen")
+                    .in_thread(event_id!("$hello"), event_id!("$hello"))
+                    .event_id(event_id!("$bot-in-thread"))
+                    .into_raw_sync(),
                 alice
                     .notice("a notice")
                     .event_id(event_id!("$notice"))
@@ -183,7 +197,18 @@ async fn which_messages_go_out_as_email_and_which_not() {
         .await;
     let mut bridged = Vec::new();
     for event in [
-        "$hello", "$own", "$bob", "$notice", "$edit", "$reply", "$tap", "$other", "$dm", "$console",
+        "$hello",
+        "$own",
+        "$bob",
+        "$bot",
+        "$bot-in-thread",
+        "$notice",
+        "$edit",
+        "$reply",
+        "$tap",
+        "$other",
+        "$dm",
+        "$console",
     ] {
         if bench.bridged(event).await {
             bridged.push(event);

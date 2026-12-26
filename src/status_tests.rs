@@ -131,6 +131,7 @@ async fn email_bot(on: bool) -> Bench {
     .unwrap();
     let state = ReplyState {
         allowed_repliers: HashSet::new(),
+        ignore_users: HashSet::new(),
         smtp_config: smtp_config.clone(),
         smtp_password: "secret".to_owned(),
         db: db.clone(),

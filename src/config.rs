@@ -31,6 +31,9 @@ impl Config {
         {
             anyhow::bail!("[smtp] list_confirmation_timeout_secs must be at least 1 (omit it to turn the notice off)");
         }
+        if let Some(smtp) = &self.smtp {
+            parse_ignore_users(smtp)?;
+        }
         Ok(())
     }
 }
@@ -140,6 +143,11 @@ pub struct SmtpConfig {
     /// no reactions, the notices loose in the room.
     #[serde(default = "default_true")]
     pub delivery_status_on_message: bool,
+    /// Matrix users whose messages never go to the list, whoever may reply: the other bots in
+    /// the room. One that answers a mail in its thread with a text (a translation, say) would
+    /// otherwise write to everybody on the list.
+    #[serde(default)]
+    pub ignore_users: Vec<String>,
 }
 
 fn default_smtp_port() -> u16 {
@@ -169,14 +177,23 @@ impl Secrets {
 }
 
 pub fn parse_allowed_repliers(security: &SecurityConfig) -> Result<HashSet<OwnedUserId>> {
-    let mut set = HashSet::new();
-    for s in &security.allowed_repliers {
+    user_ids("allowed_repliers", &security.allowed_repliers)
+}
+
+/// `[smtp] ignore_users` as Matrix user IDs (a typo there would let a bot through).
+pub fn parse_ignore_users(smtp: &SmtpConfig) -> Result<HashSet<OwnedUserId>> {
+    user_ids("[smtp] ignore_users", &smtp.ignore_users)
+}
+
+fn user_ids(key: &str, list: &[String]) -> Result<HashSet<OwnedUserId>> {
+    let mut ids = HashSet::new();
+    for s in list {
         let uid = s
             .parse::<OwnedUserId>()
-            .with_context(|| format!("Invalid Matrix user ID in allowed_repliers: {:?}", s))?;
-        set.insert(uid);
+            .with_context(|| format!("Invalid Matrix user ID in {key}: {:?}", s))?;
+        ids.insert(uid);
     }
-    Ok(set)
+    Ok(ids)
 }
 
 #[cfg(test)]
@@ -197,6 +214,32 @@ mod tests {
         assert_eq!(smtp.list_confirmation_timeout_secs, Some(3600));
         assert_eq!(config.limits.effective_max_body_bytes(), 512 * 1024);
         assert!(parse_allowed_repliers(&config.security).unwrap().is_empty());
+    }
+
+    #[test]
+    fn ignore_users_must_be_matrix_user_ids() {
+        let with = |list: &str| -> Config {
+            toml::from_str(
+                &HOUSE_INFRA.replace("[smtp]", &format!("[smtp]\nignore_users = {list}")),
+            )
+            .unwrap()
+        };
+        let config = with("[\"@translate-bot:example.org\"]");
+        config.validate().unwrap();
+        let bot: OwnedUserId = "@translate-bot:example.org".parse().unwrap();
+        let ignored = parse_ignore_users(config.smtp.as_ref().unwrap()).unwrap();
+        assert!(ignored.contains(&bot));
+        // a typo would let the bot through: the config check refuses it
+        let error = with("[\"translate-bot\"]").validate().unwrap_err();
+        assert!(
+            format!("{error:#}").contains("[smtp] ignore_users"),
+            "{error:#}"
+        );
+        // not set (the house's config so far): nobody
+        let config: Config = toml::from_str(HOUSE_INFRA).unwrap();
+        assert!(parse_ignore_users(config.smtp.as_ref().unwrap())
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
