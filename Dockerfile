@@ -69,5 +69,4 @@ COPY --from=builder /email-bot /usr/local/bin/email-bot
 VOLUME /app/store
 VOLUME /app/config
 WORKDIR /app
-ENV RUST_LOG=info
 CMD ["email-bot", "/app/config/config.toml"]

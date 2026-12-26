@@ -64,14 +64,9 @@ fn install_panic_hook() {
 #[tokio::main]
 async fn main() -> Result<()> {
     mxbot_common::health::check_if_asked();
-    // Env-filter subscriber: RUST_LOG controls verbosity.
-    // Examples:
-    //   RUST_LOG=info: default, recommended for production
-    //   RUST_LOG=debug: verbose, includes all internal state
-    //   RUST_LOG=email_bot=debug,warn: debug this crate, quiet external crates
-    //   RUST_LOG=email_bot=debug,matrix_sdk=info,warn
-    // RUST_LOG overrides the default (email_bot=info, SDK at warn), e.g.
-    //   RUST_LOG=email_bot=debug,warn
+    // The bot's own lines at info, the SDK's at warn (mxbot_common::logging). RUST_LOG replaces
+    // that filter, e.g. RUST_LOG=email_bot=debug,warn; a bare RUST_LOG=info also lets the SDK
+    // write a long line for every sync.
     mxbot_common::logging::init("email_bot");
 
     install_panic_hook();
