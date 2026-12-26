@@ -36,6 +36,8 @@ use crate::{
 struct MailServer {
     port: u16,
     greeting: Arc<Mutex<String>>,
+    /// The connections it answered so far.
+    connections: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl MailServer {
@@ -45,13 +47,25 @@ impl MailServer {
         let port = listener.local_addr().unwrap().port();
         let greeting = Arc::new(Mutex::new(greeting.to_owned()));
         let says = greeting.clone();
+        let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = connections.clone();
         tokio::spawn(async move {
             while let Ok((mut socket, _)) = listener.accept().await {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let line = format!("{}\r\n", says.lock().unwrap());
                 let _ = socket.write_all(line.as_bytes()).await;
             }
         });
-        Self { port, greeting }
+        Self {
+            port,
+            greeting,
+            connections,
+        }
+    }
+
+    /// How many connections it answered so far: the tries that reached it.
+    fn connections(&self) -> usize {
+        self.connections.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// From now on it greets with `greeting`.
@@ -829,6 +843,53 @@ async fn a_message_she_took_away_gets_no_not_sent_mark_and_no_notice() {
         .await;
     bench.outbox_round().await;
     assert_eq!(bench.sent().await, [], "nothing on or about it");
+}
+
+#[tokio::test]
+async fn while_the_database_takes_no_write_the_retry_worker_sends_nothing() {
+    let bench = email_bot(true).await;
+    bench.alice_writes("$alice", "Hello list").await;
+    let tries_before = bench.mail_server.connections();
+    bench
+        .db
+        .with(|c| Ok(c.execute("UPDATE message_routes SET smtp_next_retry_at = 0", [])?))
+        .unwrap();
+    // a full disk, a read-only volume: what is waiting can be read, nothing can be recorded
+    bench
+        .db
+        .with(|c| Ok(c.execute_batch("PRAGMA query_only = ON")?))
+        .unwrap();
+    let outbox = crate::posts::outbox(&bench.db);
+    let due = bench.db.get_failed_smtp_routes(10).await.unwrap();
+    assert_eq!(due.len(), 1, "her mail waits for its next try");
+    for _ in 0..3 {
+        for item in bench.db.get_failed_smtp_routes(10).await.unwrap() {
+            crate::try_again(&bench.db, &outbox, &bench.smtp_config, "secret", item).await;
+        }
+    }
+    assert_eq!(
+        bench.mail_server.connections(),
+        tries_before,
+        "a try that cannot be written down is not made: the mail would go out every round"
+    );
+    // writable again: the try is made, and written down before it
+    bench
+        .db
+        .with(|c| Ok(c.execute_batch("PRAGMA query_only = OFF")?))
+        .unwrap();
+    for item in bench.db.get_failed_smtp_routes(10).await.unwrap() {
+        crate::try_again(&bench.db, &outbox, &bench.smtp_config, "secret", item).await;
+    }
+    assert_eq!(bench.mail_server.connections(), tries_before + 1);
+    assert!(
+        bench
+            .db
+            .get_failed_smtp_routes(10)
+            .await
+            .unwrap()
+            .is_empty(),
+        "not due again before its next try"
+    );
 }
 
 #[tokio::test]

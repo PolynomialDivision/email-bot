@@ -704,6 +704,29 @@ impl Db {
             .context("mark_route_failed")
     }
 
+    /// Before the retry worker sends a due mail: its next try moved to `next_retry_at`, so a
+    /// send whose outcome cannot be recorded afterwards is not due again a second later.
+    /// `false`: the route no longer waits for a try (recorded by another path meanwhile). An
+    /// error: the database takes no write, and the worker must send nothing.
+    pub async fn claim_smtp_retry(
+        &self,
+        matrix_event_id: &str,
+        next_retry_at: i64,
+    ) -> Result<bool> {
+        let matrix_event_id = matrix_event_id.to_owned();
+        self.inner
+            .run(move |conn| {
+                let claimed = conn.execute(
+                    "UPDATE message_routes SET smtp_next_retry_at = ?1 \
+                     WHERE matrix_event_id = ?2 AND smtp_status IN ('pending', 'failed')",
+                    params![next_retry_at, matrix_event_id],
+                )?;
+                Ok::<bool, anyhow::Error>(claimed > 0)
+            })
+            .await
+            .context("claim_smtp_retry")
+    }
+
     /// Fetch SMTP routes eligible for (re)delivery: status is 'pending' or 'failed',
     /// attempts < 10, and next_retry_at is either NULL (a pending row written before it got
     /// one) or already past due. Covers crash-recovery of PENDING records.

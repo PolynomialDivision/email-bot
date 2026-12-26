@@ -784,6 +784,28 @@ async fn try_again(
         }
     };
 
+    // The next try is written down before the mail leaves. A send whose outcome cannot be
+    // recorded afterwards (a full disk, a read-only volume) is then not due again a second
+    // later, and while the database takes no write at all, no mail is sent: the same mail went
+    // to the list once a second otherwise.
+    let backoff_secs = (60u64 * (1u64 << (item.attempts as u32).min(10))).min(3600);
+    let next_retry_at = chrono::Utc::now().timestamp() + backoff_secs as i64;
+    match db
+        .claim_smtp_retry(&item.matrix_event_id, next_retry_at)
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => return Round::Idle,
+        Err(e) => {
+            error!(
+                matrix_event_id = %item.matrix_event_id,
+                error = %e,
+                "SMTP retry loop: the try could not be written down, nothing sent"
+            );
+            return Round::Failed(format!("recording a retry before sending it: {e:#}"));
+        }
+    }
+
     info!(
         matrix_event_id = %item.matrix_event_id,
         our_message_id = %reply.our_message_id,
@@ -803,16 +825,20 @@ async fn try_again(
                 elapsed_ms = t.elapsed().as_millis(),
                 "SMTP retry loop: relay accepted message"
             );
-            db.mark_route_smtp_accepted(&item.matrix_event_id)
-                .await
-                .ok();
+            if let Err(e) = db.mark_route_smtp_accepted(&item.matrix_event_id).await {
+                // sent, and still waiting in the database: tried again at `next_retry_at`
+                error!(
+                    matrix_event_id = %item.matrix_event_id,
+                    error = %e,
+                    "SMTP retry loop: the accepted mail could not be recorded"
+                );
+                return Round::Failed(format!("recording an accepted mail: {e:#}"));
+            }
             // its delivery status, when shown on the message
             outbox.wake();
             Round::Ok
         }
         Err(e) => {
-            let backoff_secs = (60u64 * (1u64 << (item.attempts as u32).min(10))).min(3600);
-            let next_retry_at = chrono::Utc::now().timestamp() + backoff_secs as i64;
             warn!(
                 matrix_event_id = %item.matrix_event_id,
                 our_message_id = %reply.our_message_id,
